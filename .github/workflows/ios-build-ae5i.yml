@@ -1,0 +1,32 @@
+name: Build CarWithin AE5i (unsigned IPA)
+
+on:
+  push:
+    branches: [ae5i, main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+      - name: Generate project
+        run: python3 Tools/generate_project.py
+      - name: Build unsigned IPA
+        run: |
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/source
+          APP=$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP"
+          mkdir -p Payload
+          cp -r "$APP" Payload/
+          zip -r CarWithin-AE5i-unsigned.ipa Payload
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-AE5i-unsigned
+          path: CarWithin-AE5i-unsigned.ipa
+          retention-days: 7
