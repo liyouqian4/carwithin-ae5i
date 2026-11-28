@@ -24,15 +24,15 @@ final class ZeehoOutput {
                phone: TailingPhoneInfo, onState: @escaping (String) -> Void,
                onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
         stop()
+        // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
+        // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
+        let automatic = min(24_000_000, Int((Double(frameRate.bitrate) * profile.bitrateScale).rounded()))
+        let bitrate = bitrateOverride ?? automatic
         // AE5i 专用：日志实测仪表上报 1024×488，源画面一比一，不缩放；
         // 码率按像素数自动算（约 2.5 Mbit/s），不要用 AE4i 的 15 Mbit/s。
         if profile == .zeehoAE5i {
             onLog("AE5i 专用：1024×488 一比一 · 目标 \(frameRate.rawValue) FPS · 码率 \(String(format: "%.1f", Double(bitrate) / 1_000_000)) Mbit/s · 兼容转码")
         }
-        // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
-        // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
-        let automatic = min(24_000_000, Int((Double(frameRate.bitrate) * profile.bitrateScale).rounded()))
-        let bitrate = bitrateOverride ?? automatic
         let level: CFString = encodeProfile == .main
             ? kVTProfileLevel_H264_Main_AutoLevel
             : kVTProfileLevel_H264_Baseline_AutoLevel
