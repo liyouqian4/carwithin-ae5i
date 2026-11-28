@@ -1638,6 +1638,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if importing { saveIdentityImportResult("failure: \(error.localizedDescription)") }
         }
     }
+    /// AE5i 专用版没有内置 MFi 身份，点设置里的按钮手动导入一次即可。
+    /// 文件来自旧版 1.0.6 IPA（Payload/TDSCarKit.app/ 下的 certificate.p7b、
+    /// leaf.cer、private.x963），放进“文件”App 的 CarWithin/IdentityImport
+    /// 文件夹后点导入；成功后存进本机 Keychain，开始按钮随即恢复可用。
+    private func importMFiIdentity() {
+        guard !running else { alert(CWL("请先停止 CarPlay"), CWL("停止后即可导入 MFi 身份。")); return }
+        do {
+            identity = try AccessoryIdentityStore.importFromDocuments()
+            log(CWL("MFi 身份验证通过并已保存到本机 Keychain"))
+            loadIdentity()
+            reloadVisibleSettings()
+            alert(CWL("导入成功"), CWL("MFi 身份已保存到本机 Keychain，可以开始连接了。"))
+        } catch {
+            log(CWL("MFi 身份导入失败：{1}", [String(describing: error.localizedDescription)]))
+            alert(CWL("导入失败"), error.localizedDescription)
+        }
+    }
+
     private func saveIdentityImportResult(_ result: String) {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let value = "\(ISO8601DateFormatter().string(from: Date()))\n\(result)\n"
@@ -3499,12 +3517,22 @@ extension ReceiverViewController {
         let model = withUnsafeBytes(of: &system.machine) {
             String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
         }
-        return SettingsSection(CWL("诊断信息"), [
+        var rows: [SettingsRow] = [
             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() },
             .info(CWL("浏览器页面"), BrowserReceiverPage.version),
             .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
             .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入"))
-        ])
+        ]
+        if identity == nil {
+            // AE5i 专用版没有内置 MFi 身份：从旧版 1.0.6 的 IPA 里取出
+            // certificate.p7b、leaf.cer、private.x963，放进“文件”App 中
+            // CarWithin 文件夹下的 IdentityImport 文件夹，再点这里导入。
+            // 导入后存进本机 Keychain，以后重装也不用再导。
+            var importRow = SettingsRow.action(CWL("导入 MFi 身份"), icon: ("key.fill", .systemOrange)) { [unowned self] in self.importMFiIdentity() }
+            importRow.subtitle = { CWL("先把 certificate.p7b、leaf.cer、private.x963 放进“文件”App 的 CarWithin/IdentityImport 文件夹（旧版 1.0.6 IPA 的 Payload/TDSCarKit.app 里有这三个文件）") }
+            rows.append(importRow)
+        }
+        return SettingsSection(CWL("诊断信息"), rows)
     }
 
     private func diagnosticsPage() -> SettingsPageController {
