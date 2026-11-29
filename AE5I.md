@@ -216,7 +216,7 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   - `ReceiverViewController` 只有一条启动流程（本机 CarPlay → AE5i 仪表），
     设置页只剩 Wi-Fi、输出设置（AE5i）、画面（图标大小）、外观、声音
     （iPhone 输出）、驾驶位、车辆、电池、后台与画中画、诊断与实验。
-  - 删掉 34 个文件（九号 / 春风 / 摩托车 / 台铃 / CarLife / CarLink /
+  - 删掉 33 个文件（九号 / 春风 / 摩托车 / 台铃 / CarLife / CarLink /
     Zeeho62Legacy / VideoOutputServer / 浏览器页面 / HTTPS / 蓝牙引导等）；
     `EasyConnDiscovery.swift` 留着（PxcConnection 引用它，AE5i 不走那条分支）。
   - `ZeehoOutput` 永远兼容转码（`usesRelay = false`）；`TailingProtocol`
