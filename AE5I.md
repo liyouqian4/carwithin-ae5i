@@ -127,3 +127,133 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 4. 把 设置 → 诊断与实验 → 日志 整段发回来，重点看：
    `AE5i 专用：…`、`极核首帧已发送`、`极核实际发送 … FPS`、
    `画中画`、`解码失败`、`仪表连接超时` 这几行。
+
+## MFi 身份导入（2026-11-28 22:07 补充）
+
+源码版 IPA 里没有内置 MFi 身份（`certificate.p7b` / `leaf.cer` / `private.x963`），
+所以装好后开始按钮是灰的，提示“尚未导入有效的 MFi 身份”。身份文件在官方
+1.0.6 IPA 里就有：解压 `CarWithin-1.0.6-unsigned.ipa`，在
+`Payload/TDSCarKit.app/` 下能找到这三个文件（607 / 558 / 97 字节，已核实）。
+不要把这三个文件提交进公开仓库。
+
+本分支加了两处，免去启动参数：
+- `App/Info.plist`：`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`，
+  手机“文件”App 里会出现 CarWithin 文件夹。
+- `App/ReceiverViewController.swift`：设置 → 诊断与实验 → 诊断信息里，身份未载入
+  时出现“导入 MFi 身份”按钮，点一下就从 `Documents/IdentityImport/` 读三个文件，
+  存进本机 Keychain，开始按钮随即恢复可用。
+
+朋友操作顺序：新版装好打开一次 → 电脑上从 1.0.6 IPA 里取出三个文件发到手机 →
+“文件”App → 我的 iPhone → CarWithin → 新建 IdentityImport 文件夹 → 三个文件
+移进去 → CarWithin 设置 → 诊断与实验 → 导入 MFi 身份 → 成功后选 AE5i 入口测试。
+
+## 实测结果（2026-11-29 07:28，朋友新日志 CarWithin-diagnostics-b7573bd5.txt）
+
+- MFi 身份导入成功（22:34:32，Keychain 载入，ECDSA 自检通过）。第一次导入失败
+  是因为 certificate.p7b 还没放进文件夹（22:30:55），放好后一次成功。
+- AE5i 入口全程打通：仪表在 192.168.0.1，PXC 握手及媒体协商通过，
+  “极核源画面 1024×488 → 输出 1024×488（一比一）”，首帧已发送，
+  目标 25 FPS、码率 2.5 Mbit/s、兼容转码。
+- 内存稳住了：开播后每 5 秒一行，54 MB → 63 MB（约 50 秒），
+  相对之前 AE4i 的 80–180 MB/s、6.6 GB 被 Jetsam 杀掉，基本是平的。
+  帧率稳定在 22.6–22.9 FPS（目标 25，仪表拉帧速度所限，和之前 AE2 入口一致）。
+- 画中画 07:28:43 开启，之后没有关闭记录。
+- 小插曲：前两次启动报“自动查找未发现仪表”，因为手机一开始连着家里
+  Wi-Fi（192.168.66.243），切到仪表 Wi-Fi（192.168.0.50）后才找到；
+  07:28:25 那次超时后是正常停止并自动重连，不是闪退。
+- 未验证完：这份日志只播了约 1 分钟（导出时还在跑），锁屏 10 分钟
+  的长测还没做，需要朋友锁屏继续跑 10 分钟再导一份日志。
+
+## 实测结果（续，2026-11-29 07:28–07:35，同一时段长日志 CarWithin-diagnostics-b7a76d14.txt）
+
+- 同一次投屏连续跑了约 6 分半（07:28:34 首帧 → 07:35:06 最后一行 FPS），
+  帧率稳定 22.6–23.0 FPS，内存一直在 54–68 MB 之间锯齿波动，没有单调上涨。
+  旧版 3 分钟冲到 6.6 GB 被 Jetsam 杀掉的问题已解决。
+- 后台保活有效：日志里十几次“App 已进入后台，CarPlay 继续运行”，
+  每次之后帧还在继续发，仪表没有出现连接超时。
+- 已知小毛刺：每次进后台都会触发一次 VideoToolbox 解码失败 -12903
+  （偶尔还有编码提交失败 -12903），画面卡约 1 秒，App 自己要关键帧恢复
+  （82 ms / 约 1 s 到达），帧率短暂掉到约 20 再回到 22.8。这是 iOS 后台
+  切换解码会话的老问题，自愈，不导致断开。
+- 待确认：这 6 分半里锁屏状态不明；日志在 07:35:10 以 App 重新启动的
+  行收尾，可能是朋友打开 App 导出日志，不能据此判断是手动停止还是掉线。
+  仍需一次明确的锁屏 10 分钟长测，并确认结束方式是手动停止。
+
+## 实测结果（锁屏长测通过，2026-11-29 18:09–18:27，CarWithin-diagnostics-514c8236.txt）
+
+- 朋友按清单跑的锁屏长测，画中画是关着测的。
+- 18:09:37 第一次启动又连着家里 Wi-Fi（192.168.1.14），超时失败；
+  切到仪表 Wi-Fi 后 18:09:57 重启，首帧 18:09:58。
+- 18:10:07 进后台（锁屏）→ 18:26:53 回到前台导出日志，
+  后台连续约 16 分 46 秒，204 行 FPS 记录不断，帧率稳定 22.4–22.9。
+- 内存 46–56 MB 为主，18:16:05–18:17:05 曾涨到 81→94 MB，
+  随后自己降回 48 MB——锯齿波动，不是泄漏，峰值也在通过标准内。
+- 整个晚上只有一次 -12903 解码失败（18:10:07 进后台时），自愈；
+  仪表一次没超时，没有停止记录，导出时还在跑。
+- 结论：锁屏长测通过。画中画关闭的情况下，光靠静音保活也能扛住
+  锁屏 17 分钟。满足分享计划，可以发 v1.0.6-ae5i 公开版。
+
+## 60 FPS 测试（2026-11-29 18:38–18:43，CarWithin-diagnostics-5634acb4.txt）
+
+- 朋友把帧率改到 60 FPS 跑了约 5 分钟，目标 60 FPS · 码率 6.0 Mbit/s。
+- 实际帧率 47–53，多数时间约 52 FPS——达不到满 60，但稳定不断。
+- 内存 48–63 MB 为主，峰值 89 MB 后自己降回 55 MB，无泄漏迹象。
+- 后台切换 3 次，一次 -12903 解码失败（进后台时），自愈；
+  仪表没超时，没断线，导出时还在跑。
+- 结论：60 帧能用，实际约 52 帧；想满 60 可能是仪表拉取或编码上限，
+  不是内存问题。默认 25 帧已够用，60 帧当可选档位。
+
+## AE5i 私人版（2026-11-29 晚，仅 AE5i，分支 ae5i）
+
+- 朋友私人使用，不与大众版本相同：删掉九号 / 台铃 / 春风 / 摩托车 /
+  CarLife / 浏览器 / AirPlay / iPad 投送等所有其他车型和输出，只留 AE5i。
+- 改动（相对多车型 AE5i 分支）：
+  - `TailingDisplayProfile` 只剩 `.zeehoAE5i`（1024×488 一比一，25 FPS，
+    码率自动 2.5 Mbit/s）；`ZeehoCanvas` 已删。
+  - `HeadUnitOutput` 只剩 `.zeehoAE5i`；`outputMode` 是常量，不再选车型。
+  - `NativeReceiver` 只留 Zeeho 输出；`ReceiverConfiguration` 只留 AE5i 字段
+    （`zeehoProfile` 默认 `.zeehoAE5i`）。
+  - `ReceiverViewController` 只有一条启动流程（本机 CarPlay → AE5i 仪表），
+    设置页只剩 Wi-Fi、输出设置（AE5i）、画面（图标大小）、外观、声音
+    （iPhone 输出）、驾驶位、车辆、电池、后台与画中画、诊断与实验。
+  - 删掉 34 个文件（九号 / 春风 / 摩托车 / 台铃 / CarLife / CarLink /
+    Zeeho62Legacy / VideoOutputServer / 浏览器页面 / HTTPS / 蓝牙引导等）；
+    `EasyConnDiscovery.swift` 留着（PxcConnection 引用它，AE5i 不走那条分支）。
+  - `ZeehoOutput` 永远兼容转码（`usesRelay = false`）；`TailingProtocol`
+    的 SE Plus 扩展回复已删。
+  - 显示名改成 CarWithin AE5i，版本 1.0.6-ae5i（build 19），和 1.0.6 区分。
+  - 权限文案按 AE5i 改写；Bonjour 服务去掉已不发布的 `_tds-carkit._tcp`。
+  - 朋友要求（2026-11-29 19:16）：首页本机前面的汽车图标改成电动车
+    （`car.side.fill` → `scooter`）；极核仪表连接卡片上的“连接设置”按钮
+    删掉（设置里右上角齿轮 → 输出设置已有，不重复）。
+  - 朋友的旧设置保留：帧率 / 码率 / 档位仍读 `zeehoAE4iFrameRate` 等旧 key，
+    升级后不用重设；MFi 身份在 Keychain 里，同一 Bundle ID + 同一 Apple ID
+    签名重装不用再导。
+- 仍保留：AirPlay 配对身份（本机 CarPlay 会话需要它）、静音音频保活 +
+  画中画、ANT BMS 卡片、MFi 身份导入按钮、文件共享、本机传输能力测试。
+- 构建：同以前，推送到 main 后 GitHub Actions（ios-build-ae5i.yml）编译，
+  产物 `CarWithin-AE5i-unsigned`，保留 7 天。
+
+## 改名与界面清理（2026-11-29 晚，用户要求）
+
+- 名字与图标由 Muse 设计：App 叫**极核 CarPlay**（桌面名、导航栏、关于卡片），
+  设备名默认**极核 AE5i**（iPhone 设置 › 通用 › CarPlay 里显示的名字，
+  旧版叫 CarWithin AE5i；朋友已保存的名字不受影响，只影响新安装的默认值）。
+- 新图标：深蓝底 + 青色电动滑板车 + 车把上的发光仪表屏 + 闪电，
+  已替换 `App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`（1024×1024）。
+  CarPlay 主屏的车辆按钮、设置里的“显示车辆按钮”图标也从汽车换成电动车。
+- 关于页：GitHub 项目本来就已经指向我们自己的仓库
+  （`https://github.com/liyouqian4/carwithin-ae5i`，不用改）；
+  “版本记录”“赞赏与支持”两行删掉；“检查更新”保留，但改到查我们自己的
+  发布（`AppReleaseService` 的仓库地址和 API 从 xmz28/CarWithin 改成
+  liyouqian4/carwithin-ae5i；`ReleaseVersion` 比较时忽略 `-ae5i` 后缀）。
+  注意：检查更新要能查到东西，发布时必须附带 `ios-update.json`
+  （product 填 "CarWithin"，version 与 tag 一致，build 递增），否则会报
+  “当前公开版本尚未提供 ios-update.json”。Copyright © 2026 xmz28 保留
+  （AGPL 要求保留原作者署名）。
+- 设置 › 支持：关注作者的抖音链接改成 **muse.ai**（显示 muse.ai）；
+  “请我喝杯咖啡”删掉；“反馈与建议”（问卷星链接）改成**意见反馈**，
+  点开直接发邮件到 liyouqian4@gmail.com（主题已填“极核 CarPlay 意见反馈”，
+  正文提示附上诊断日志）。诊断与实验、关于保留。
+- `SupportViews.swift` 里的 DeveloperSupportViewController /
+  ContributionsViewController 现在没入口了，但文件还留着，能编译，不用管。

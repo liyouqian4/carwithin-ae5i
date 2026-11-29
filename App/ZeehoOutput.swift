@@ -125,7 +125,8 @@ final class ZeehoOutput {
             self.prioritizeQuality = prioritizeQuality
             self.profileLevel = profileLevel
             self.encodeProfileName = encodeProfileName
-            self.usesRelay = profile == .zeehoSEPlus && videoMode.effective(for: frameRate) == .relay
+            // AE5i 私人版：永远兼容转码，不走直传。
+            self.usesRelay = false
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, log: onLog)
             self.onState = onState

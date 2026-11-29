@@ -28,7 +28,7 @@ struct AppRelease: Decodable, Identifiable, Sendable {
     let assets: [Asset]
     var update: IOSUpdateMetadata?
 
-    static let repository = URL(string: "https://github.com/xmz28/CarWithin")!
+    static let repository = URL(string: "https://github.com/liyouqian4/carwithin-ae5i")!
     var version: String { tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name }
     var pageURL: URL { Self.repository.appendingPathComponent("releases/tag").appendingPathComponent(tag_name) }
     var isStable: Bool { !draft && !prerelease && ReleaseVersion(version) != nil }
@@ -78,7 +78,9 @@ struct IOSUpdateMetadata: Codable, Sendable {
 struct ReleaseVersion: Comparable {
     let components: [Int]
     init?(_ value: String) {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        // AE5i 私人版的版本号带 -ae5i 后缀（如 1.0.6-ae5i），比较时只取横线前的部分。
+        let core = value.split(separator: "-", maxSplits: 1).first ?? Substring(value)
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
         guard (1...3).contains(parts.count) else { return nil }
         let numbers = parts.compactMap { part -> Int? in
             guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
@@ -146,14 +148,14 @@ struct AppReleaseService {
     func latestTag() async throws -> String { try await publishedLatest().tag_name }
 
     private func publishedLatest() async throws -> AppRelease {
-        let (data, _) = try await read("https://api.github.com/repos/xmz28/CarWithin/releases/latest")
+        let (data, _) = try await read("https://api.github.com/repos/liyouqian4/carwithin-ae5i/releases/latest")
         let release = try Self.decoder().decode(AppRelease.self, from: data)
         guard release.isStable else { throw ReleaseError.invalid }
         return release
     }
 
     func history(page: Int) async throws -> Page {
-        let (data, response) = try await read("https://api.github.com/repos/xmz28/CarWithin/releases?per_page=30&page=\(page)")
+        let (data, response) = try await read("https://api.github.com/repos/liyouqian4/carwithin-ae5i/releases?per_page=30&page=\(page)")
         let releases = try Self.decoder().decode([AppRelease].self, from: data).filter(\.isStable)
         return Page(releases: releases, hasNext: response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true)
     }

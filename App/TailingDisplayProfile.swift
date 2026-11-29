@@ -23,14 +23,6 @@ enum ZeehoVideoMode: Int, CaseIterable, Sendable {
     }
 }
 
-enum ZeehoCanvas: Int, CaseIterable, Sendable {
-    case wide = 0, compatible = 1
-    var title: String { self == .wide ? "全宽 1600×770" : "兼容 800×480" }
-    var size: InstrumentFrameSize {
-        self == .wide ? InstrumentFrameSize(width: 1600, height: 770) : InstrumentFrameSize(width: 800, height: 480)
-    }
-}
-
 /// 仪表输出的编码码率。自动档按 profile 的像素倍率从 2.5 Mbit/s 起算并随帧率放大；
 /// 手动档直接给定值。码率越高越清晰，也越吃仪表 Wi-Fi 和解码能力。
 enum ZeehoBitrate: Int, CaseIterable, Sendable {
@@ -106,80 +98,33 @@ struct InstrumentFrameSize: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
+/// AE5i 私人版：只留 AE5i 一个仪表。其他极核/台铃入口已删。
 enum TailingDisplayProfile: Equatable, Sendable {
-    case tailing43
-    case zeeho62
-    case zeehoSEPlus
-    case zeehoAE2
-    /// 2026 款极核 AE4i Pro+ 这类新一代 6.2 寸仪表：面板像素 2048×968
-    /// （1024×484 的 2 倍），媒体配置阶段就上报这个尺寸。
-    case zeehoAE4i
     /// 2026 款极核 AE5i（TDQ0211Z，仪表 MCU CF_AE5iMA12266）：
     /// 实测日志里仪表每次都上报 1024×488，帧率参考 30，走 PXC
-    /// 10922/10711/10710，和 AE2/AE4i 同一路。不要用 AE4i 的
-    /// 2048×968 源画面再缩下来（码率 15 Mbit/s，实际只有约 22 FPS），
-    /// 也不要用 AE2 的 1024×480 拉伸到 1024×488。
-    /// AE5i 直接按 1024×488 一比一出，25 FPS，自动码率约 2.5 Mbit/s。
+    /// 10922/10711/10710。直接按 1024×488 一比一出，25 FPS，
+    /// 自动码率约 2.5 Mbit/s。
     case zeehoAE5i
 
-    var isZeeho: Bool { self != .tailing43 }
+    var isZeeho: Bool { true }
 
     /// CarPlay starts producing frames before the instrument reports its media dimensions.
     var preferredSize: InstrumentFrameSize {
-        switch self {
-        case .tailing43: return InstrumentFrameSize(width: 480, height: 272)
-        case .zeeho62, .zeehoAE2: return InstrumentFrameSize(width: 1024, height: 480)
-        case .zeehoSEPlus: return InstrumentFrameSize(width: 800, height: 480)
-        // 按面板像素向 CarPlay 请求画面，缩放时才能一比一，不白白放大 2 倍。
-        case .zeehoAE4i: return InstrumentFrameSize(width: 2048, height: 968)
         // AE5i 实测上报就是 1024×488，一比一，不缩放。
-        case .zeehoAE5i: return InstrumentFrameSize(width: 1024, height: 488)
-        }
+        InstrumentFrameSize(width: 1024, height: 488)
     }
 
-    /// 编码码率随仪表输出像素数放大。旧款 6.2 寸 1024×480 用 2.5 Mbit/s 实测可用，
-    /// 2048×968 的像素数是它的 4 倍；再留一点余量给文字边缘，取 6 倍。
-    var bitrateScale: Double {
-        switch self {
-        case .zeehoAE4i: return 6
-        default: return 1
-        }
-    }
+    /// 编码码率随仪表输出像素数放大。AE5i 用 2.5 Mbit/s 基准。
+    var bitrateScale: Double { 1 }
 
-    /// 2 倍屏上的文字边缘对量化很敏感，编码时优先画质而不是编码速度。
-    var prioritizesEncodingQuality: Bool { self == .zeehoAE4i }
+    /// AE5i 不用 AE4i 那套优先画质的编码设置。
+    var prioritizesEncodingQuality: Bool { false }
 
     func outputSize(for reported: InstrumentFrameSize) -> InstrumentFrameSize? {
-        switch self {
-        case .tailing43:
-            return reported == preferredSize ? preferredSize : nil
-        case .zeeho62:
-            guard reported.width == 1024, [480, 484, 488].contains(reported.height) else { return nil }
-            return reported.height == 484 ? reported : preferredSize
-        case .zeehoAE5i:
-            // AE5i 只认它自己上报的 1024×488；480/484 是其他极核仪表
-            // 的尺寸，出现在这里说明选错了入口或仪表换了固件，直接拒绝，
-            // 别悄悄缩放到别的尺寸出画。
-            guard reported.width == 1024, reported.height == 488 else { return nil }
-            return reported
-        case .zeehoAE2:
-            guard (240...1920).contains(reported.width), (240...1080).contains(reported.height) else { return nil }
-            return InstrumentFrameSize(width: reported.width & ~1, height: reported.height & ~1)
-        case .zeehoSEPlus:
-            // Use the PXC media dimensions verbatim. Bound pixel-buffer allocations and
-            // require even dimensions for the encoder's 4:2:0 chroma format.
-            guard (2...1920).contains(reported.width), (2...1080).contains(reported.height),
-                  reported.width >= reported.height, reported.width.isMultiple(of: 2),
-                  reported.height.isMultiple(of: 2) else { return nil }
-            return reported
-        case .zeehoAE4i:
-            // 仪表上报的多半就是它自己解码缓冲区的尺寸：2048×968 是 1024×484 面板的
-            // 2 倍上报。按上报尺寸原样编码，仪表放大或一比一都正确；老款 1024×480 的
-            // 6.2 寸仪表选到这一项时也接受，编码时再缩到它的尺寸。
-            guard (1024...2048).contains(reported.width), (480...1080).contains(reported.height),
-                  reported.width >= reported.height, reported.width.isMultiple(of: 2),
-                  reported.height.isMultiple(of: 2) else { return nil }
-            return reported
-        }
+        // AE5i 只认它自己上报的 1024×488；480/484 是其他极核仪表
+        // 的尺寸，出现在这里说明仪表换了固件，直接拒绝，
+        // 别悄悄缩放到别的尺寸出画。
+        guard reported.width == 1024, reported.height == 488 else { return nil }
+        return reported
     }
 }
