@@ -242,6 +242,10 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   - 重构时误删了 `ReceiverViewController` 的两个声明：`restartingAutomatically`
     （网络自动重连计数）和 `zeeho62AutomaticSwitch`（“自动查找仪表 IP”开关，
     AE5i 仍用它决定走 PXC 自动发现还是手动填 IP），已补回。
+- 首页卡片收紧（2026-11-29 晚，朋友反馈两张卡片太大，挡住下面连上后才出现的
+  本机预览框）：标题 32→28、图标 48→36、卡片内边距和间距收小、启动按钮变矮、
+  说明文字缩短（本机卡片说明改成一句话，极核仪表连接卡片的说明去掉重复的
+  “先点启动”一句）。
 
 ## 改名与界面清理（2026-11-29 晚，用户要求）
 

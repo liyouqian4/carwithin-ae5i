@@ -205,7 +205,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "gearshape.fill"), style: .plain, target: self, action: #selector(toggleSettings))
         navigationItem.rightBarButtonItem?.accessibilityLabel = CWL("设置")
         locationManager.delegate = self
-        heading.font = .systemFont(ofSize: 32, weight: .bold)
+        heading.font = .systemFont(ofSize: 28, weight: .bold)
         heading.numberOfLines = 0
 
         explanation.font = .preferredFont(forTextStyle: .body); explanation.textColor = .secondaryLabel; explanation.numberOfLines = 0
@@ -231,8 +231,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let heroIcon = UIImageView(image: UIImage(systemName: "scooter"))
         heroIcon.tintColor = .systemBlue
         heroIcon.contentMode = .scaleAspectFit
-        heroIcon.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        heroIcon.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        heroIcon.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        heroIcon.heightAnchor.constraint(equalToConstant: 36).isActive = true
         let titleStack = UIStackView(arrangedSubviews: [heroIcon, heading])
         titleStack.axis = .horizontal; titleStack.alignment = .center; titleStack.spacing = 14
         let statusIcon = UIImageView(image: UIImage(systemName: "circle.fill"))
@@ -252,9 +252,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
         let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, networkSummary])
-        heroStack.axis = .vertical; heroStack.spacing = 14
+        heroStack.axis = .vertical; heroStack.spacing = 10
         heroStack.isLayoutMarginsRelativeArrangement = true
-        heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
+        heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)
         heroStack.backgroundColor = .secondarySystemGroupedBackground
         heroStack.layer.cornerRadius = 24; heroStack.layer.cornerCurve = .continuous
         let stack = UIStackView(arrangedSubviews: [heroStack])
@@ -270,12 +270,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startButton.configuration?.cornerStyle = .large
         startButton.configuration?.image = UIImage(systemName: "play.fill")
         startButton.configuration?.imagePadding = 8
-        startButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 18, leading: 24, bottom: 18, trailing: 24)
+        startButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 24, bottom: 12, trailing: 24)
         heroStack.addArrangedSubview(startButton)
 
 
         configureConnectionCard(zeehoCard, title: "极核仪表连接", symbol: "scooter", color: .systemBlue,
-            instructions: CWL("先在极核 CarPlay点“启动本机 CarPlay”。若仪表没出画，保持极核 CarPlay运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。"), status: zeehoCardStatus)
+            instructions: CWL("若仪表没出画，保持本 App 运行，去极核 APP 打开仪表投屏导航，出画后立刻切回。"), status: zeehoCardStatus)
         stack.addArrangedSubview(zeehoCard)
 
 
@@ -315,7 +315,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         logView.backgroundColor = .secondarySystemBackground; logView.layer.cornerRadius = 12
         logView.heightAnchor.constraint(equalToConstant: 220).isActive = true
         transportProbeButton.addTarget(self, action: #selector(testSameDeviceTransport), for: .touchUpInside)
-        stack.axis = .vertical; stack.spacing = 16; stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical; stack.spacing = 12; stack.translatesAutoresizingMaskIntoConstraints = false
         let scroll = UIScrollView(); scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.keyboardDismissMode = .interactive
         scroll.panGestureRecognizer.require(toFail: videoSurface.touchOwnershipGestureRecognizer)
@@ -556,7 +556,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         card.axis = .vertical
         card.spacing = 10
         card.isLayoutMarginsRelativeArrangement = true
-        card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 18)
+        card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
         card.backgroundColor = .secondarySystemGroupedBackground
         card.layer.cornerRadius = 20
         card.layer.cornerCurve = .continuous
@@ -1112,7 +1112,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             ]))
         }
         heading.attributedText = headingText
-        explanation.text = CWL("无需外接盒子，直接在这台 iPhone 上启动并显示 CarPlay。")
+        explanation.text = CWL("无需外接盒子，在本机启动并显示 CarPlay。")
         connectionHelp.text = CWL("先在系统设置连接 Wi-Fi，再在极核 CarPlay选择对应预设。")
         refreshNetworkSummary()
         refreshVideoOutputSummary()
