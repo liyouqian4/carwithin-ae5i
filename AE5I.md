@@ -233,12 +233,15 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   画中画、ANT BMS 卡片、MFi 身份导入按钮、文件共享、本机传输能力测试。
 - 构建：同以前，推送到 main 后 GitHub Actions（ios-build-ae5i.yml）编译，
   产物 `CarWithin-AE5i-unsigned`，保留 7 天。
-- 推送后两次编译修复（2026-11-29 晚）：
+- 推送后三次编译修复（2026-11-29 晚）：
   - 桥接头 `TDSCarKit-Bridging-Header.h` 还引用已删的 `ikcp.h`（提交 72d3abc 删掉该行）。
   - `NinebotH264Encoder.swift` 不能删：`ZeehoOutput` 用它的 `H264Encoder` /
     `H264EncodedFrame` / `H264EncoderError`；它依赖的 `H264AnnexB`（原在已删的
     `NinebotProtocol.swift`）已移进本文件，错误改抛 `H264EncoderError` 的新 case；
     `NativeReceiver` 的 `TailingPerformanceDiagnostics.cpuTime()` 改成本地私有方法。
+  - 重构时误删了 `ReceiverViewController` 的两个声明：`restartingAutomatically`
+    （网络自动重连计数）和 `zeeho62AutomaticSwitch`（“自动查找仪表 IP”开关，
+    AE5i 仍用它决定走 PXC 自动发现还是手动填 IP），已补回。
 
 ## 改名与界面清理（2026-11-29 晚，用户要求）
 

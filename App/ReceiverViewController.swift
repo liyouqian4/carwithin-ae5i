@@ -103,6 +103,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let index = max(0, min(zeehoAE5iEncodeProfileControl.selectedSegmentIndex, options.count - 1))
         return options[index]
     }
+    /// 网络自动重连进行中时，不重置重连计数（见 restartNetwork 相关逻辑）。
+    private var restartingAutomatically = false
+    /// “自动查找仪表 IP”开关（AE5i 仍用它：开 = PXC 自动发现仪表，不填 IP；
+    /// 关 = 手动填仪表 IP）。名字带 zeeho62 是历史遗留，别误删。
+    private let zeeho62AutomaticSwitch = UISwitch()
     private var usesAutomaticZeehoAddress: Bool { zeeho62AutomaticSwitch.isOn }
     private var activeZeehoAddressField: UITextField { zeehoAddressField }
     private func updateZeehoStatus(_ message: String) {
