@@ -21,9 +21,18 @@ final class NativeReceiver {
             if !enabled { self?.localSkipping = false }
         }
     }
+    /// 进程 CPU 时间（秒）。原属已删除的 TailingOutput.swift 的 TailingPerformanceDiagnostics，
+    /// 仅诊断日志用（DEBUG）。
+    private static func cpuTime() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        return Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
+            + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
+    }
+
     #if DEBUG
     private var diagnosticStarted = ProcessInfo.processInfo.systemUptime
-    private var diagnosticCPU = TailingPerformanceDiagnostics.cpuTime()
+    private var diagnosticCPU = Self.cpuTime()
     private var diagnosticFrames = 0, diagnosticBytes = 0
     private var diagnosticPreviousArrival: Double?
     private var diagnosticGap = 0.0, diagnosticWork = 0.0, diagnosticMainDelay = 0.0, diagnosticMainWork = 0.0
@@ -33,7 +42,7 @@ final class NativeReceiver {
         diagnosticPreviousArrival = arrival; diagnosticWork = max(diagnosticWork, work)
         let elapsed = arrival - diagnosticStarted
         guard elapsed >= 5 else { return }
-        let cpu = TailingPerformanceDiagnostics.cpuTime()
+        let cpu = Self.cpuTime()
         log(String(format: CWL("接收性能：输入 %.1f FPS / %.0f KiB/s，最大帧间隔 %.0f ms，转发最大 %.1f ms，本机队列 %d，主线程排队/处理最大 %.1f/%.1f ms，CPU %.0f%%（单核100%%），热状态 %d，低电量模式 %d"),
             Double(diagnosticFrames) / elapsed, Double(diagnosticBytes) / elapsed / 1024,
             diagnosticGap * 1000, diagnosticWork * 1000, localInFlight,
@@ -259,7 +268,7 @@ final class NativeReceiver {
         zeeho.stop()
         #if DEBUG
         diagnosticStarted = ProcessInfo.processInfo.systemUptime
-        diagnosticCPU = TailingPerformanceDiagnostics.cpuTime()
+        diagnosticCPU = Self.cpuTime()
         diagnosticFrames = 0; diagnosticBytes = 0; diagnosticPreviousArrival = nil
         diagnosticGap = 0; diagnosticWork = 0; diagnosticMainDelay = 0; diagnosticMainWork = 0
         #endif

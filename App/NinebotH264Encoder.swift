@@ -1,4 +1,6 @@
 // Adapted from xmz28/ninebot_pro.
+// 注意：文件名带 Ninebot，但 ZeehoOutput 也用这里的 H264Encoder / H264EncodedFrame /
+// H264EncoderError（极核 AE5i 的编码走同一套），不要当成九号专属文件删掉。
 import AVFoundation
 import Foundation
 import VideoToolbox
@@ -228,6 +230,8 @@ enum H264EncoderError: LocalizedError {
     case missingParameterSets
     case frameDropped
     case invalidated
+    case incompleteAVCCLength
+    case unknownH264Framing
 
     var errorDescription: String? {
         switch self {
@@ -242,6 +246,61 @@ enum H264EncoderError: LocalizedError {
         case .missingBlockBuffer: CWL("编码器输出缺少数据块")
         case .missingParameterSets: CWL("H.264 关键帧缺少 SPS/PPS")
         case .invalidated: CWL("H.264 编码器已停止")
+        case .incompleteAVCCLength: CWL("H.264 数据长度前缀不完整")
+        case .unknownH264Framing: CWL("H.264 数据帧格式未知")
         }
+    }
+}
+
+/// AVCC 长度前缀 → Annex-B 起始码。原属已删除的 NinebotProtocol.swift，
+/// 九号删除后随编码器保留：h264CompressionCallback 仍用它转码流、补 SPS/PPS。
+enum H264AnnexB {
+    static func convertFromAVCC(_ data: Data) throws -> Data {
+        let bytes = [UInt8](data)
+        guard !bytes.isEmpty else { return data }
+        // VideoToolbox 输出始终是 AVCC。不能用"开头像起始码"来猜格式：
+        // 长度 256–511 字节的 NAL，其 4 字节长度前缀是 00 00 01 xx，会被误判成 Annex-B
+        // 而原样发出，仪表解出损坏的 P 帧，表现为重影、拖影和卡顿。
+
+        var result = Data()
+        result.reserveCapacity(bytes.count + 16)
+        var index = 0
+        while index < bytes.count {
+            guard bytes.count - index >= 4 else { throw H264EncoderError.incompleteAVCCLength }
+            let size = Int(bytes.readBE32(at: index))
+            index += 4
+            guard size > 0, size <= bytes.count - index else { throw H264EncoderError.unknownH264Framing }
+            result.append(contentsOf: [0, 0, 0, 1])
+            result.append(contentsOf: bytes[index..<(index + size)])
+            index += size
+        }
+        return result
+    }
+
+    static func containsNAL(type: UInt8, in data: Data) -> Bool {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4 else { return false }
+        for index in 0..<(bytes.count - 3) {
+            let length = startCodeLength(in: bytes, at: index)
+            if length > 0, index + length < bytes.count,
+               bytes[index + length] & 0x1f == type { return true }
+        }
+        return false
+    }
+
+    private static func startCodeLength(in bytes: [UInt8], at index: Int) -> Int {
+        guard index + 2 < bytes.count, bytes[index] == 0, bytes[index + 1] == 0 else { return 0 }
+        if bytes[index + 2] == 1 { return 3 }
+        if index + 3 < bytes.count, bytes[index + 2] == 0, bytes[index + 3] == 1 { return 4 }
+        return 0
+    }
+}
+
+private extension [UInt8] {
+    func readBE32(at index: Int) -> UInt32 {
+        (UInt32(self[index]) << 24) |
+        (UInt32(self[index + 1]) << 16) |
+        (UInt32(self[index + 2]) << 8) |
+        UInt32(self[index + 3])
     }
 }
