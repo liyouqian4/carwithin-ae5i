@@ -101,8 +101,9 @@ struct InstrumentFrameSize: Equatable, Sendable, CustomStringConvertible {
 /// AE5i 私人版：只留 AE5i 一个仪表。其他极核/台铃入口已删。
 enum TailingDisplayProfile: Equatable, Sendable {
     /// 2026 款极核 AE5i（TDQ0211Z，仪表 MCU CF_AE5iMA12266）：
-    /// 实测日志里仪表每次都上报 1024×488，帧率参考 30，走 PXC
-    /// 10922/10711/10710。直接按 1024×488 一比一出，25 FPS，
+    /// 原厂固件每次上报 1024×488；第三方 AE5_i 1.0.1（全屏投屏）
+    /// 改报 1024×600。两种都接受，按仪表上报的一比一出。
+    /// 帧率参考 30，走 PXC 10922/10711/10710。25 FPS，
     /// 自动码率约 2.5 Mbit/s。
     case zeehoAE5i
 
@@ -110,7 +111,8 @@ enum TailingDisplayProfile: Equatable, Sendable {
 
     /// CarPlay starts producing frames before the instrument reports its media dimensions.
     var preferredSize: InstrumentFrameSize {
-        // AE5i 实测上报就是 1024×488，一比一，不缩放。
+        // 默认按原厂 1024×488 起；仪表上报后以协商尺寸为准，
+        // 改版固件上报 1024×600 时编码器会按上报尺寸重建。
         InstrumentFrameSize(width: 1024, height: 488)
     }
 
@@ -121,10 +123,11 @@ enum TailingDisplayProfile: Equatable, Sendable {
     var prioritizesEncodingQuality: Bool { false }
 
     func outputSize(for reported: InstrumentFrameSize) -> InstrumentFrameSize? {
-        // AE5i 只认它自己上报的 1024×488；480/484 是其他极核仪表
-        // 的尺寸，出现在这里说明仪表换了固件，直接拒绝，
-        // 别悄悄缩放到别的尺寸出画。
-        guard reported.width == 1024, reported.height == 488 else { return nil }
+        // 只认 AE5i 的两种上报尺寸：原厂固件 1024×488，
+        // 第三方 AE5_i 1.0.1 全屏投屏 1024×600。其他尺寸
+        // 说明仪表换了不认识的固件，直接拒绝，别悄悄缩放到
+        // 别的尺寸出画。
+        guard reported.width == 1024, [488, 600].contains(reported.height) else { return nil }
         return reported
     }
 }

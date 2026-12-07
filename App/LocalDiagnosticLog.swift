@@ -40,4 +40,13 @@ enum LocalDiagnosticLog {
             catch { DispatchQueue.main.async { completion(nil) } }
         }
     }
+    /// 删除已保存的 current.log / previous.log。走同一条串行队列，
+    /// 因此排在已入队的写入之后，正在跑的投屏随后写入时会重建 current.log。
+    static func clear(_ completion: @escaping () -> Void) {
+        queue.async {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent("current.log"))
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent("previous.log"))
+            DispatchQueue.main.async { completion() }
+        }
+    }
 }

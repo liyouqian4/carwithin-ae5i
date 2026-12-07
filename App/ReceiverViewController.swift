@@ -136,7 +136,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// Persisted in headUnitOutputV2（旧值读不到就回落到 AE5i）。
     private enum HeadUnitOutput: Int {
         case zeehoAE5i
-        var title: String { CWL("极核 AE5i 6.2 寸（1024×488）") }
+        var title: String { CWL("极核 AE5i 6.2 寸") }
         var zeehoProfile: TailingDisplayProfile? { .zeehoAE5i }
         var usesInstrumentWiFi: Bool { true }
     }
@@ -1511,8 +1511,8 @@ extension ReceiverViewController {
         page(CWL("画面")) { [unowned self] in
             let plan = planDisplay()
             return [
-                SettingsSection(CWL("极核 AE5i 6.2 寸（1024×488）"), [
-                    .info(CWL("仪表画面"), "1024×488 · H.264 · 目标 \(selectedZeehoAE5iFrameRate.rawValue) FPS"),
+                SettingsSection(CWL("极核 AE5i 6.2 寸"), [
+                    .info(CWL("仪表画面"), "1024×488 / 1024×600 · H.264 · 目标 \(selectedZeehoAE5iFrameRate.rawValue) FPS"),
                     .info(CWL("下次启动"), "\(plan.width)×\(plan.height) · \(plan.fps) FPS · \(plan.codec.displayName)")
                 ]),
                 SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
@@ -1715,7 +1715,7 @@ extension ReceiverViewController {
         page(CWL("输出设置")) { [unowned self] in
             var rows: [SettingsRow] = []
             rows.append(.control("自动查找仪表 IP", icon: ("network", .systemBlue), zeeho62AutomaticSwitch))
-            rows.append(.info(CWL("画面规格"), CWL("AE5i 实测上报 1024×488 · 兼容转码 · 一比一，不缩放")))
+            rows.append(.info(CWL("画面规格"), CWL("AE5i 上报 1024×488（原厂）或 1024×600（改版全屏）· 兼容转码 · 一比一，不缩放")))
             rows.append(.control(CWL("仪表目标帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), zeehoAE5iFrameRateControl))
             rows.append(.control(CWL("编码码率"), icon: ("speedometer", .systemOrange), zeehoAE5iBitrateControl))
             rows.append(.control(CWL("编码档位"), icon: ("film", .systemIndigo), zeehoAE5iEncodeProfileControl))
@@ -1727,7 +1727,7 @@ extension ReceiverViewController {
                 rows.append(.field(CWL("仪表 IP 地址"), activeZeehoAddressField, placeholder: "192.168.0.1"))
             }
             rows.append(.note(zeehoStatus))
-            return [SettingsSection(CWL("极核 AE5i 6.2 寸（1024×488）"), footer: CWL("先在极核 CarPlay点“启动本机 CarPlay”。若仪表没出画，保持极核 CarPlay运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
+            return [SettingsSection(CWL("极核 AE5i 6.2 寸"), footer: CWL("先在极核 CarPlay点“启动本机 CarPlay”。若仪表没出画，保持极核 CarPlay运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
         }
     }
 
@@ -1766,6 +1766,17 @@ extension ReceiverViewController {
                         while let next = presenter.presentedViewController { presenter = next }
                         presenter.present(sheet, animated: true)
                     }
+                }, .action(CWL("清空日志"), icon: ("trash.fill", .systemRed)) { [unowned self] in
+                    let confirm = UIAlertController(title: CWL("清空日志"), message: CWL("将删除已保存的诊断日志，导出的文件不受影响。确定要清空吗？"), preferredStyle: .alert)
+                    confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+                    confirm.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { _ in
+                        LocalDiagnosticLog.clear { [weak self] in
+                            self?.lines.removeAll()
+                            self?.logView.text = ""
+                            self?.alert(CWL("已清空"), CWL("诊断日志已清空。"))
+                        }
+                    })
+                    (self.settingsNavigation ?? self).present(confirm, animated: true)
                 }])
             ]
         }
