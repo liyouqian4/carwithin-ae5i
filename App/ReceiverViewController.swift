@@ -2225,7 +2225,8 @@ extension ReceiverViewController {
                         LocalDiagnosticLog.clear { [weak self] in
                             self?.lines.removeAll()
                             self?.logView.text = ""
-                            self?.alert(CWL("已清空"), CWL("诊断日志已清空。"))
+                            // 2026-12-08：点“清空”后不再弹“已清空”——确认框已经问过一次，
+                            // 再弹一次是多余的打扰；日志框变空本身就是已清空的反馈。
                         }
                     })
                     (self.settingsNavigation ?? self).present(confirm, animated: true)
