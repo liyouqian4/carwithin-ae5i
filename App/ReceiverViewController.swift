@@ -2219,17 +2219,12 @@ extension ReceiverViewController {
                         presenter.present(sheet, animated: true)
                     }
                 }, .action(CWL("清空日志"), icon: ("trash.fill", .systemRed)) { [unowned self] in
-                    let confirm = UIAlertController(title: CWL("清空日志"), message: CWL("将删除已保存的诊断日志，导出的文件不受影响。确定要清空吗？"), preferredStyle: .alert)
-                    confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
-                    confirm.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { _ in
-                        LocalDiagnosticLog.clear { [weak self] in
-                            self?.lines.removeAll()
-                            self?.logView.text = ""
-                            // 2026-12-08：点“清空”后不再弹“已清空”——确认框已经问过一次，
-                            // 再弹一次是多余的打扰；日志框变空本身就是已清空的反馈。
-                        }
-                    })
-                    (self.settingsNavigation ?? self).present(confirm, animated: true)
+                    // 2026-12-08：点一下直接清空，不弹确认——诊断日志不值钱（导出的文件不受影响），
+                    // 测试时清得频繁，确认框是打扰；日志框变空本身就是已清空的反馈。
+                    LocalDiagnosticLog.clear { [weak self] in
+                        self?.lines.removeAll()
+                        self?.logView.text = ""
+                    }
                 }])
             ]
         }
