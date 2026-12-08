@@ -76,6 +76,32 @@ enum TailingDiscovery {
         return nil
     }
 
+    static func connectDirect(localIP: String, port: UInt16,
+                        track: @escaping (TailingSocket) throws -> TailingSocket,
+                        check: @escaping () throws -> Void) throws -> (address: String, socket: TailingSocket) {
+        var candidates: [String] = []
+        if let previous = UserDefaults.standard.string(forKey: savedAddressKey), !previous.isEmpty {
+            candidates.append(previous)
+        }
+        if !candidates.contains("192.168.0.1") { candidates.append("192.168.0.1") }
+        var lastError: Error?
+        for address in candidates {
+            var socket: TailingSocket?
+            do {
+                try check()
+                let next = try track(TailingSocket.create())
+                socket = next
+                try next.connect(localIP: localIP, remoteIP: address, port: port, timeout: 3)
+                try check()
+                return (address, next)
+            } catch {
+                socket?.close()
+                lastError = error
+            }
+        }
+        throw lastError ?? TailingError.timeout("直连仪表失败")
+    }
+
     static func connect(localIP: String, port: UInt16,
                         track: @escaping (TailingSocket) throws -> TailingSocket,
                         check: @escaping () throws -> Void) throws -> (address: String, socket: TailingSocket) {

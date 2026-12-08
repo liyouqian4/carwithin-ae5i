@@ -72,11 +72,20 @@ final class TailingConnection: @unchecked Sendable {
         var discoveredSocket: TailingSocket?
         if targetIP.isEmpty && isZeeho {
             log("极核正在自动查找仪表 IP，本机 Wi-Fi 地址 \(localIP)")
-            let discovered = try TailingDiscovery.connect(localIP: localIP, port: ports.announcement,
-                track: { [self] in try tracked($0) }, check: { [self] in try checkHealth() })
-            targetIP = discovered.address
-            discoveredSocket = discovered.socket
-            log("极核发现仪表候选地址 \(targetIP)，正在验证 PXC 投屏请求")
+            // 先直连最可能的仪表地址（跟作者 App 一样直连 192.168.0.1，3 秒超时），
+            // 扫码刚绑完仪表可能还没完全就绪，子网扫描 0.4 秒容易错过；直连不上再全网段扫描。
+            if let direct = try? TailingDiscovery.connectDirect(localIP: localIP, port: ports.announcement,
+                track: { [self] in try tracked($0) }, check: { [self] in try checkHealth() }) {
+                targetIP = direct.address
+                discoveredSocket = direct.socket
+                log("极核直连仪表 \(targetIP)，正在验证 PXC 投屏请求")
+            } else {
+                let discovered = try TailingDiscovery.connect(localIP: localIP, port: ports.announcement,
+                    track: { [self] in try tracked($0) }, check: { [self] in try checkHealth() })
+                targetIP = discovered.address
+                discoveredSocket = discovered.socket
+                log("极核发现仪表候选地址 \(targetIP)，正在验证 PXC 投屏请求")
+            }
         }
         try checkHealth()
         // 先全部监听，再请求仪表反向连接；不使用所有网卡的通配地址。
