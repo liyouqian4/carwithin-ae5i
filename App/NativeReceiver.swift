@@ -70,6 +70,8 @@ final class NativeReceiver {
         onControl: { [weak self] control in self?.press(control) },
         log: { [weak self] in self?.log($0) })
     var onZeehoState: ((String) -> Void)?
+    /// `*` 短按 = 退出投屏：主线程回调，ReceiverViewController 接上后走“软退出到空闲监听”。
+    var onExitCastingRequested: (() -> Void)?
     /// 待命模式状态变化（主线程回调）：true = 已连接、等 SET；false = 已开始投屏或已退出待命。
     var onZeehoStandby: ((Bool) -> Void)?
     /// 待命模式下会话中途断开（仪表断开等）：调用方回到空闲状态并提示。
@@ -215,6 +217,12 @@ final class NativeReceiver {
     /// 待命模式：用户点“直接开始投屏”时调用。
     func beginCasting() { zeeho.beginCasting() }
 
+    /// 只停仪表输出（PXC 会话）：发停止投屏通知、关 PXC，
+    /// 不动本机 CarPlay 会话（NWListener + AirPlay 会话 + sameDevice 都留着），
+    /// 这样 `*` 退出后 App 回到空闲监听，仪表按 SET 还能重新进入。
+    /// 和 `stop()`（全停）不同：这里不碰 listener / sessions / generation。
+    func stopZeehoOutput() { queue.async { [weak self] in self?.zeeho.stop() } }
+
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.
@@ -233,6 +241,14 @@ final class NativeReceiver {
         }
     }
     func press(_ control: CarPlayControl) {
+        // `*` 短按 = 退出投屏：会话动作，不发给 CarPlay；不在 activeMedia 守卫后面——
+        // 退出本身就是要停掉会话，媒体会话异常时也要能退。真正的状态切换
+        //（软退出到空闲监听）由 ReceiverViewController 的 onExitCastingRequested 接手。
+        if control == .exitCasting {
+            log(CWL("收到 * 退出投屏"))
+            DispatchQueue.main.async { [weak self] in self?.onExitCastingRequested?() }
+            return
+        }
         queue.async { [weak self] in
             guard let self, let media = self.activeMedia else { self?.log(CWL("CarPlay 尚未连接，无法发送「{1}」", [String(describing: control.title)])); return }
             let knobUp = CarPlayInfo.knobReport()

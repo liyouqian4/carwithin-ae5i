@@ -297,7 +297,8 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   `ZeehoKeyTranslator`（`App/ZeehoKeyTranslator.swift`，由 ZYNPG_JH 安卓版移植，
   常量、码表、默认映射照搬安卓版）→ 现成的 `NativeReceiver.press()`（HID / Siri）。
 - 默认映射：上=旋钮上一项、下=旋钮下一项、SET=选择、BACK=返回；
-  `*` 短按无动作（安卓的应用内市场在 iOS 无对应项）、双击播放/暂停、长按 Siri。
+  `*` 短按退出投屏（2026-12-07 新增，见下节“`*` 键短按退出投屏”）、
+  双击播放/暂停、长按 Siri。
 - 实测适配：固件**只发 type 2 按下帧，不发 type 0 松开帧**，
   所以每条按下帧只触发一次动作，不启动计时器连发（否则一次点按会多发最多 30 次）；
   `*` 键的短按/双击/长按全部按超时兜底（280ms / 450ms）。
@@ -398,3 +399,149 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 2. 跑一次 60 FPS、1024×600，看日志里每 5 秒一行的内存数：15 秒内稳在
    60–90MB 就是修好了；如果还往 200MB 以上爬，说明还有别的分配源，
    再拿 Instruments 的 Allocations 看。
+
+## 车机蓝牙自动唤醒 + 快捷指令（2026-12-07，未真机验证）
+
+目标：像汽车那样，上车蓝牙一连，后台 App 被叫起来，自动切车机 Wi-Fi、
+开始投屏 CarPlay，不用掏手机。原作者 ZYNPG_JH App 的“车机蓝牙自动唤醒”
+分三层，这里做了两层：BLE 唤醒 + 快捷指令拉起。经典蓝牙触发没做，
+原因：iOS 没有干净的系统 API 告诉 App“某台经典蓝牙设备连上了”，
+只有 AVAudioSession 音频路由变化——那是任何音频设备切换都会触发的信号，
+分辨不出是不是车机，也唤不醒被结束的 App。
+
+- BLE 唤醒（`App/ZeehoBLEWake.swift`，单例 `ZeehoBLEWake.shared`）：
+  单独一个带 restore identifier（`"zeeho-ble-wake"`）的 `CBCentralManager`，
+  不复用 ANT BMS 那个（`App/ANTBMSClient.swift`，无状态恢复）。
+  `AppDelegate.application(_:didFinishLaunchingWithOptions:)` 里尽早创建，
+  系统因蓝牙事件冷启动 App 时 `centralManager(_:willRestoreState:)` 才能
+  把恢复的蓝牙对象交回来；界面还没建好时到的唤醒事件排队
+  （`pendingWake`），`SceneDelegate` 接上回调后 `drainPendingWake()` 补发。
+  `Info.plist` 已有 `bluetooth-central` 后台模式和
+  `NSBluetoothAlwaysUsageDescription`，不需要新 entitlement。
+- 绑定：只存 peripheral identifier + 名字进 UserDefaults，不存任何密码。
+  扫描只认 `CFMOTO-` 前缀名和/或广播里带 FFE0 service 的设备；
+  ZEEHO App 连着车机蓝牙时车机可能不广播，扫描页提示先退出极核 App 再扫，
+  同时用 `retrieveConnectedPeripherals(withServices: [FFE0])` 列出系统层
+  已连上的设备。已绑设备用 `retrievePeripherals(withIdentifiers:)` 重连，
+  不只依赖扫描。断开后保持一个待连接（`connect` 本身是挂起等待，不轮询），
+  车子再通电广播时系统自动连上，`didConnect` 即唤醒事件；不自动重连死循环，
+  失败 5 秒后重试一次即可。
+- 唤醒流程（`ReceiverViewController.handleBLEWake()`）：蓝牙连上后先查
+  当前 Wi-Fi 是否已是绑定的车机 SSID（`NEHotspotNetwork.fetchCurrent`，
+  复用现有的 Wi-Fi 名检测），是就直接启动；不是就每 0.5 秒查一次，
+  最多等 15 秒 iOS 自动加入；等不到就发一条本地通知提醒手动点一下进屏。
+  唤醒时绝不存、不传 Wi-Fi 密码：iOS 首次加入后已记住该网络，等自动加入即可。
+  已在运行就不重起。所有唤醒事件写诊断日志（`[蓝牙唤醒]` 前缀），
+  方便朋友导出日志验证。
+- 强杀后的限制：iOS 不会为蓝牙事件拉起被划掉的 App。强杀后台后蓝牙唤醒失效，
+  需手动打开一次 App，或配好快捷指令自动化兜底（见下）。设置页里如实写了
+  这条限制，不承诺做不到的事。
+- 快捷指令层（`App/ZeehoStartIntent.swift` + `Info.plist`）：
+  App Intent“启动极核 CarPlay”（AppIntents，`openAppWhenRun`）和
+  URL Scheme `zeeho-carplay://start`（不要用原作者的 `zynpgjh`）。
+  `SceneDelegate.scene(_:openURLContexts:)` 收到 `zeeho-carplay://start`
+  后启动投屏；Intent 执行时通过通知 + UserDefaults 标记把启动请求递进 App，
+  `ReceiverViewController` 在 `viewDidAppear` / `becameActive` /
+  通知回调里消费（通知先到或标记兜底，两边都盖住）。
+  设置页里写了配自动化的方法：iPhone「快捷指令」→「自动化」→ 新建，
+  触发条件选「蓝牙」连接车机蓝牙（CFMOTO- 开头）时，动作为
+  「运行『启动极核 CarPlay』」（App 动作）或「打开 URL：zeeho-carplay://start」。
+  配好后即使 App 被清理，上车连蓝牙也能前台拉起。
+- 开关默认关（UserDefaults 键 `zeehoBLEWakeEnabled`，opt-in），
+  默认的自动投屏行为一点不变。启动走同一条路：
+  `ReceiverViewController.startReceiver(automatic:)`（手动点启动和自动启动
+  共用，见下节），自动启动时不在后台弹设置页，验证失败只记日志 + 发通知。
+- “新的一程”：断开 ≥30 秒后的重连算新的一程（车子断电重开），清掉
+  “用户已退出”抑制（见下节），恢复自动启动；短于 30 秒的瞬断不清除。
+  30 秒是启发值，[未确认]。
+
+### 测试步骤（朋友真机）
+
+1. 设置 → 车机蓝牙自动唤醒 → 点“扫描车机 BLE 蓝牙设备”，靠近车机、
+   确认车已通电，列表里出现 CFMOTO-1332，点一下绑定；再打开总开关。
+   （搜不到时先退出极核 App 再扫。）
+2. 后台测试：App 切后台（别划掉），车断电，等 30 秒以上，再通电。
+   看 CarPlay 是否自动出现，日志里应有 `[蓝牙唤醒] 车机蓝牙已连接，唤醒启动投屏`。
+3. 强杀恢复：划掉 App，手动打开一次，确认蓝牙唤醒恢复（管理器重新接上待连接）。
+4. 快捷指令：按设置页里的方法配好自动化，划掉 App，车断电重开，
+   看上车连蓝牙时 App 是否被前台拉起并开始投屏。
+5. 唤醒失败时：日志里看是没等到 Wi-Fi（15 秒超时发了通知）还是蓝牙没连上，
+   把诊断日志导出来。
+
+### 待确认（需真机验证）
+
+- 后台被蓝牙叫起来后，静音音频会话能否在后台成功激活（`keepAlive.start()`），
+  以及 CarPlay 会话在后台启动是否完整——这是后台唤醒最可能卡住的一步。
+- FFE0 是否真的出现在车机蓝牙广播里（反编译结论，广播里是否带它尚未真机确认）；
+  如果广播里没有 FFE0 且名字也不是 CFMOTO- 开头，扫描会漏掉。
+- 断开 30 秒算“新的一程”是否合理（启发值）；以及车子断电后蓝牙到底多久才断开。
+- 快捷指令自动化里“蓝牙连接车机”触发条件能否精确选到 CFMOTO-1332
+  （iOS 快捷指令的蓝牙触发是否按设备区分）。
+
+## `*` 键短按退出投屏（2026-12-07，未真机验证）
+
+- `*`（code 4144 / 0x1030）短按 = 退出投屏（大退），回仪表原生界面，
+  能看电量、里程这些数据。双击播放/暂停、长按 Siri 保持不动。
+  实测依据：之前会话掉线（TCP 54）后车机就是回到未连接的二维码主界面，
+  所以停投屏就能回原生界面。
+- 接线：翻译器 `ZeehoKeyTranslator` 的 `customShort` 默认改成 `.exitCasting`
+  （`App/ZeehoKeyTranslator.swift`）；`NativeReceiver.press()` 在
+  `activeMedia` 守卫之前拦截 `.exitCasting`，不发给 CarPlay，
+  经 `onExitCastingRequested` 交给
+  `ReceiverViewController.stopFromStarKey()`；停投屏复用已有的停止逻辑，
+  不另写一套（只停仪表输出，见下）。
+- 软退出，不是全停：`NativeReceiver.stopZeehoOutput()` 只停仪表输出——
+  `ZeehoOutput.stop()` → `TailingConnection.close()` 先发 0x20590
+  `{"control": 0}` 停止投屏通知、再关 PXC（干净退出，区别于 TCP 54 异常掉线）。
+  本机 CarPlay 会话（sameDevice + NWListener + AirPlay 会话）留着，
+  App 回到“空闲监听”，这样仪表上按 SET 重新进入时 App 还能接回来；
+  全停会把本机 CarPlay 也停掉，仪表 SET 就叫不回来了。
+- 抑制：`*` 退出后置位 UserDefaults `zeehoUserExitedCasting`，
+  蓝牙唤醒 / 其他自动启动不再自己连回来。抑制在以下情况解除：
+  任何一次成功启动（`startReceiver` 里统一清掉——手动点启动、
+  仪表 SET 重连、新的一程蓝牙唤醒都是启动）；待命模式下按 SET 走的也是
+  启动路，同样清掉。抑制只拦 App 自己主动发起的重连，
+  仪表 SET 发起的重连不受影响。
+- 空闲监听（`ReceiverViewController` 的探针，每 2 秒一次）：
+  第一层裸连仪表 10930（不发数据，只看监听在不在）；第二层完整握手
+  （发 0x70000010，看 0x70000011 的 status 是否 true），只在“刚由断变通”
+  或每 10 秒做一次，避免每 2 秒发一次投屏请求打扰仪表。
+  重连三条缺一不可：(1) 退出后 5 秒静默期已过（退出瞬间的残留广播不算）；
+  (2) “消失重现”——先有至少 2 次连续探不到（≥4 秒不可达），才认定仪表是
+  “走开又回来”（用户按了 SET），而不是一直就在线；(3) 完整握手成功。
+  重连走整条启动路（`startReceiver(automatic: true)`，清抑制、重建配置、
+  重连仪表）。仪表一直在线时不自动重连，靠手动点「重新进入 CarPlay」
+  （`*` 退出后首页按钮变成这个）；重连失败留在空闲监听，计数清零，
+  等下一次“消失重现”再试，避免每 2 秒重试、反复发失败通知。
+  全停（点“停止 CarPlay”）时探针也停掉。
+
+### 回 CarPlay 的完整流程（用户原话：不用碰手机）
+
+CarPlay 中按 `*` → 仪表原生主界面 → 往上翻（Up 键）到二维码界面 →
+按 SET → 回到 CarPlay。App 在 `*` 退出后不自己重连，等仪表按 SET
+重新就绪（探针看到 10930 消失重现 + 握手成功）才重连。
+
+### 测试步骤（朋友真机）
+
+1. CarPlay 中按 `*`：确认仪表回到原生主界面，能看电量、里程；
+   手机 App 状态栏显示“已退出投屏（按 *）”，首页按钮变成“重新进入 CarPlay”；
+   等 10 秒，确认 App 没有自己重连（仪表不回 CarPlay，日志里没有重连）。
+2. 在仪表上往上翻到二维码界面，按 SET：确认回到 CarPlay；
+   日志里应有 `[* 退出] 仪表重新就绪（按 SET 后），正在重新进入 CarPlay…`。
+3. 再按一次 `*` 退出，这次点手机上的「重新进入 CarPlay」，确认手动重连也行。
+4. `*` 退出后车断电、等 30 秒以上、再通电：确认蓝牙唤醒恢复自动启动
+   （新的一程清抑制），而不是一直被抑制拦住。
+5. 退出后立刻（5 秒内）再按 SET：确认不会立刻重连（静默期），
+   等几秒后再按 SET 应能重连（或点「重新进入 CarPlay」）。
+
+### 待确认（需真机验证）[未确认]
+
+- 之前 TCP 54 异常掉线后，车机回到二维码界面按 SET 连不上；`*` 是干净退出
+  （发了停止投屏通知），车机状态可能不一样，朋友实测为准，不要假设一定行。
+- 仪表退出投屏后 10930 是否还接受投屏请求、0x70000011 的 status 是否变化：
+  如果一直接受（从没消失），探针看不到“重新就绪”，App 不会自动重连，
+  只能靠手动点「重新进入 CarPlay」；如果退出后 10930 就不再接受请求，
+  探针也看不到“重新就绪”，同样靠手动重连。两种情况下手动重连都应能工作，
+  实测时记下日志里探针的每一步（裸连通/断、握手成功/失败）再定。
+- `*` 退出后，本机 CarPlay 会话（sameDevice）留在后台继续跑视频解码，
+  是否多耗电、以及仪表原生界面下 iPhone 的 CarPlay 是否有异常表现。

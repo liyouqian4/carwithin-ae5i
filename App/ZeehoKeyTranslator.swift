@@ -19,8 +19,14 @@ import Foundation
 /// - `*` 键的短按/双击/长按全部按超时兜底：单击动作在 280ms 双击窗口结束时触发，
 ///   长按动作在 450ms 超时触发；如果固件某天开始发松开帧，松开路径仍按安卓逻辑处理。
 /// - 已知局限：固件不发松开帧时，无法区分“点按”和“按住”——按住 `*` 超过 450ms 时，
-///   短按动作（如果用户配了，默认无动作）会在 280ms 先触发，长按动作不再重复触发
-///  （一次手势只发一个动作）。默认映射下短按无动作，所以默认行为完全正确。
+///   短按动作会在 280ms 先触发，长按动作不再重复触发（一次手势只发一个动作）。
+///   默认映射下短按是退出投屏，所以按住 `*` 超过 280ms 也会退出投屏，长按 Siri 只有
+///   在 280ms 内没触发短按时才可能——实测中 `*` 要么点一下退出，要么按住 450ms 出 Siri，
+///   两者靠按住时长区分，按住超过 280ms 仍会先退出（见下）。
+/// - `*` 短按默认是退出投屏（`.exitCasting`）：280ms 双击窗口一过就触发；
+///   想按 Siri 要按住 450ms——但 280ms 时短按已先触发退出，所以默认映射下
+///   长按 Siri 实际上很难触发（除非先双击再按住）。这是单帧超时兜底的固有限制，
+///   不是 bug；要 Siri 请点控制栏的 Siri 按钮或用 CarPlay 里的 Siri。
 enum ZeehoKeyEvent {
     /// PXC 控制通道 0x10350：type 0 = 松开，1 或 2 = 按下（两者等同处理）。
     case pxcButton(code: Int, type: Int)
@@ -33,7 +39,8 @@ enum ZeehoKeyEvent {
 /// 按键映射配置：与安卓 `ZeehoKeyMapConfig` 的 7 个字段一一对应。
 /// `nil` = 无动作（安卓的 NONE，以及 iOS 上没有对应项的 OPEN_APP_MARKET / TOGGLE_ULTRA_CLUSTER）。
 struct ZeehoKeyMapConfig: Codable, Equatable {
-    /// `*` 键短按。安卓默认 OPEN_APP_MARKET（应用内市场，iOS 无对应项）→ 这里默认 nil。
+    /// `*` 键短按。安卓默认 OPEN_APP_MARKET（应用内市场，iOS 无对应项）；
+    /// fork 默认改为退出投屏（`.exitCasting`，大退回仪表原生界面）。
     var customShort: CarPlayControl?
     /// `*` 键双击。默认 PLAY_PAUSE。
     var customDouble: CarPlayControl?
@@ -49,7 +56,7 @@ struct ZeehoKeyMapConfig: Codable, Equatable {
     var backAction: CarPlayControl?
 
     static let `default` = ZeehoKeyMapConfig(
-        customShort: nil, customDouble: .playPause, customLong: .siri,
+        customShort: .exitCasting, customDouble: .playPause, customLong: .siri,
         upAction: .knobPrevious, downAction: .knobNext,
         setAction: .select, backAction: .back)
 
@@ -109,7 +116,7 @@ final class ZeehoKeyTranslator {
     private var lastEchoAt: Date?
 
     /// - Parameters:
-    ///   - keyMap: 映射配置，默认用安卓的默认值（`*` 短按无动作，见 `ZeehoKeyMapConfig.default`）。
+    ///   - keyMap: 映射配置，默认用安卓的默认值（`*` 短按退出投屏，见 `ZeehoKeyMapConfig.default`）。
     ///   - onControl: 翻译出的动作，调用方直接转给 `NativeReceiver.press()`。
     ///   - log: 诊断日志（未知键、回声抑制等），建议接到现有的 onLog。
     init(keyMap: ZeehoKeyMapConfig = .load(),

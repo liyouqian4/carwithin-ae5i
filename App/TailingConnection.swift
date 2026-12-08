@@ -175,6 +175,44 @@ final class TailingConnection: @unchecked Sendable {
         return (socket, pullWait)
     }
 
+    // MARK: - 轻量探测（`*` 退出后的空闲监听用）
+
+    /// 裸连仪表 10930（不发任何数据）：只看监听端口在不在。无协议副作用，
+    /// 适合每 2 秒轮询一次。返回 true = 端口能连上。
+    static func probeAnnouncementPort(localIP: String, targetIP: String) -> Bool {
+        do {
+            let socket = try TailingSocket.create()
+            defer { socket.close() }
+            try socket.connect(localIP: localIP, remoteIP: targetIP, port: TailingPorts.ios.announcement, timeout: 0.5)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 完整握手探测：连 10930，发 0x70000010，看 0x70000011 的 status 是否 true。
+    /// 只握手不建会话。返回 true 只代表仪表接受投屏请求，不代表用户按了 SET——
+    /// 调用方还要用静默期 + “消失重现”规则过滤。
+    /// [未确认] 仪表退出投屏后 10930 是否还接受请求、status 是否变化；
+    /// 若一直接受，探测看不到“重新就绪”，重连只能靠手动点启动（见 AE5I.md）。
+    static func probeAnnouncement(localIP: String, targetIP: String) -> Bool {
+        do {
+            let socket = try TailingSocket.create()
+            defer { socket.close() }
+            try socket.connect(localIP: localIP, remoteIP: targetIP, port: TailingPorts.ios.announcement, timeout: 1.0)
+            try socket.write(TailingProtocol.control(0x70000010, payload: TailingProtocol.json([
+                "phoneType": "iOS", "packageName": Bundle.main.bundleIdentifier ?? "CarWithin"
+            ])), timeout: 1.0)
+            let reply = try TailingProtocol.readControl { try socket.readExactly($0, timeout: 2) }
+            guard reply.command == 0x70000011,
+                  let payload = try? TailingProtocol.object(reply.payload),
+                  payload["status"] as? Bool == true else { return false }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func checkHealth() throws {
         condition.lock()
         defer { condition.unlock() }

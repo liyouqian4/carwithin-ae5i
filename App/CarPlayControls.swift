@@ -3,10 +3,13 @@ import Foundation
 /// Buttons CarWithin can press on the iPhone's behalf. Raw values are the browser message names.
 /// 车把按键的动作。`Codable` / `Equatable` 是给 `ZeehoKeyMapConfig` 用的
 ///（按键映射要存进 UserDefaults）；无关联值，编译器自动合成。
+/// `exitCasting` 不是 HID：它是“退出投屏”的会话动作（`*` 短按），
+/// `NativeReceiver.press()` 里单独处理，不发给 CarPlay。
 enum CarPlayControl: String, CaseIterable, Codable, Equatable {
     case home, back, select, knobPrevious, knobNext
     case previous, playPause, next
     case siri, hookSwitch
+    case exitCasting
 
     var title: String {
         switch self {
@@ -20,6 +23,7 @@ enum CarPlayControl: String, CaseIterable, Codable, Equatable {
         case .next: CWL("下一曲")
         case .siri: "Siri"
         case .hookSwitch: CWL("接听/挂断")
+        case .exitCasting: CWL("退出投屏")
         }
     }
 
@@ -35,6 +39,7 @@ enum CarPlayControl: String, CaseIterable, Codable, Equatable {
         case .next: "forward.fill"
         case .siri: "mic.fill"
         case .hookSwitch: "phone.fill"
+        case .exitCasting: "xmark.circle"
         }
     }
 }
