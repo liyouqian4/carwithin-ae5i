@@ -10,6 +10,8 @@ final class InstrumentVideoCanvas {
     private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private var cachedJPEG: Data?
     private var cachedBounds: CGRect?
+    private var scaledPool: CVPixelBufferPool?
+    private var scaledPoolSize: (width: Int, height: Int)?
 
     func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
         bmsOverlay = image.map { CIImage(cgImage: $0) }
@@ -36,9 +38,21 @@ final class InstrumentVideoCanvas {
 
     func fittedImage(_ image: CVPixelBuffer, width: Int, height: Int) throws -> CVPixelBuffer {
         if bmsOverlay == nil, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+        if scaledPoolSize?.width != width || scaledPoolSize?.height != height {
+            scaledPool = nil
+            var pool: CVPixelBufferPool?
+            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            ] as CFDictionary, &pool)
+            guard status == kCVReturnSuccess, let pool else { throw CanvasError.allocation(status) }
+            scaledPool = pool
+            scaledPoolSize = (width, height)
+        }
         var buffer: CVPixelBuffer?
-        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-                                         [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, scaledPool!, &buffer)
         guard status == kCVReturnSuccess, let buffer else { throw CanvasError.allocation(status) }
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         compositor.render(fittedCanvas(image, in: bounds), to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())

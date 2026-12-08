@@ -465,7 +465,8 @@ final class ZeehoOutput {
                     lastKeyframe = -.infinity
                 }
                 guard let encoder else { return nil }
-                try encoder.encode(try fittedImage(image, to: size), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
+                let fitted = try autoreleasepool { try fittedImage(image, to: size) }
+                try encoder.encode(fitted, presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
                                    forceKeyframe: forceKeyframe || lastKeyframe == -.infinity)
                 encoder.complete()
                 let result = lock.withLock {

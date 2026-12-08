@@ -373,3 +373,28 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 - SET 键帧在待命态是否一定到达（之前只在投屏中收到过 0x10350 帧）。
 - 扫码后系统是否弹“加入 Wi-Fi”确认框（iOS 版本行为），以及已在车机 Wi-Fi
   上时重复扫码是否直接成功。
+
+## 60 FPS 内存增长修复（2026-12-07，未真机验证）
+
+- 原因（见 `60FPS_MEMORY.md`）：60 FPS + 1024×488→1024×600 缩放时，
+  `InstrumentVideoCanvas.fittedImage` 每帧 `CVPixelBufferCreate` 一个新的
+  2.46MB IOSurface 缓冲，且发送循环没有 `autoreleasepool`，CoreImage 临时对象
+  攒到会话结束才释放。15 秒内 63MB → 324MB。四条帧队列都查过，都有上限，
+  不是它们的问题，这次没动队列逻辑。
+- 修复 1（`App/InstrumentVideoCanvas.swift`）：`fittedImage` 改成
+  `CVPixelBufferPool` 复用。尺寸不变时直接返回原图（fast path 保留）；
+  尺寸变化时重建 pool（32BGRA、目标宽高、IOSurfaceProperties 空字典）；
+  每帧从 pool 取缓冲再渲染。创建/取缓冲失败仍抛 `CanvasError.allocation(status)`。
+  池子不会无限长：`encode()` 每帧后调 `complete()` 同步等编码完成，同一时间
+  最多 1–2 个缓冲在编码器手里。
+- 修复 2（`App/ZeehoOutput.swift` `encode()`）：只改缩放那一步，
+  `let fitted = try autoreleasepool { try fittedImage(image, to: size) }`，
+  再把 fitted 传给 `encoder.encode`。`fittedImage` 返回的是 CF 对象（像素缓冲），
+  不受 pool 影响；改动只影响 CoreImage 临时对象的释放时机。其他行没动。
+
+### 验证方法（朋友真机）
+
+1. 码率改回自动档再测（上次手动选了 12Mbps，自动档 60 FPS 下是 6Mbps）。
+2. 跑一次 60 FPS、1024×600，看日志里每 5 秒一行的内存数：15 秒内稳在
+   60–90MB 就是修好了；如果还往 200MB 以上爬，说明还有别的分配源，
+   再拿 Instruments 的 Allocations 看。
