@@ -939,10 +939,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, let scanner else { return }
             // 解析失败：留在扫码页，提示后点“好”可直接重试（再扫或再从相册选），不用重进。
             guard let binding = ZeehoQRBinding.parse(text) else {
-                self.log(CWL("扫码未识别：不是极核仪表的二维码"))
-                scanner.noteRejected(text)
+                self.log(CWL("扫码未识别：不是极核仪表的二维码") + "（" + ZeehoQRBinding.safeSummary(text) + "）")
                 let alert = UIAlertController(title: CWL("不是极核二维码"),
-                    message: CWL("请扫描极核仪表上的二维码（“打开 ZEEHO APP 扫码连接”那个）。用相机直接扫、浏览器打开都会报错，那是正常的。"),
+                    message: CWL("请扫描极核仪表上的二维码（“打开 ZEEHO APP 扫码连接”那个）。用相机直接扫、浏览器打开都会报错，那是正常的。如果一直报这个错，可能是拍屏幕的摩尔纹让个别字符读错了，换个角度或距离重拍一张清晰正对的照片，再从相册选它识别。"),
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: CWL("好"), style: .default) { _ in scanner.resetForRetry() })
                 scanner.present(alert, animated: true)

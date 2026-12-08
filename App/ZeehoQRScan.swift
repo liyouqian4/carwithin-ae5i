@@ -21,6 +21,7 @@ struct ZeehoQRBinding {
 
     /// 只接受极核后台的 app_download 链接，且必须带 ssid + pwd；其他内容一律拒绝。
     static func parse(_ text: String) -> ZeehoQRBinding? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text), url.scheme == "https",
               url.host == "zhbackend.zeehoev.com", url.path == "/app_download/",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
@@ -29,6 +30,14 @@ struct ZeehoQRBinding {
         guard let ssid = params["ssid"], !ssid.isEmpty,
               let passphrase = params["pwd"], !passphrase.isEmpty else { return nil }
         return ZeehoQRBinding(ssid: ssid, passphrase: passphrase, mac: params["mac"], model: params["modelid"])
+    }
+
+    /// 诊断用摘要：只说长度、极核前缀和参数名是否齐全，绝不含任何参数值、也不含二维码原文。
+    /// 用在解析失败的日志里，下次再报“不是极核二维码”时能分清是读错了字符还是扫错了码。
+    static func safeSummary(_ text: String) -> String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixOK = t.hasPrefix("https://zhbackend.zeehoev.com/app_download/")
+        return "长度 \(t.count)，极核前缀：\(prefixOK ? "是" : "否")，含 ssid 参数：\(t.contains("ssid=") ? "是" : "否")，含 pwd 参数：\(t.contains("pwd=") ? "是" : "否")"
     }
 }
 
@@ -85,9 +94,8 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var handled = false
     private let statusLabel = UILabel()
-    /// 刚被拒的码：直播扫码 5 秒内不再对同一个码重复弹提示，给用户留时间移开镜头或点相册。
-    private var lastRejectedText: String?
-    private var lastRejectedAt: Date?
+    /// 解析失败后的重试冷却：读错一两个字符很常见（拍屏摩尔纹），1.6 秒内不再重复试同一个坏读。
+    private var cooldownUntil = Date.distantPast
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -176,6 +184,7 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else { showUnavailable(); return }
         session.addInput(input)
+        configureCamera(device)
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else { showUnavailable(); return }
         session.addOutput(output)
@@ -209,23 +218,59 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         statusLabel.isHidden = false
     }
 
-    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject],
-                         from connection: AVCaptureConnection) {
-        guard !handled,
-              let code = metadataObjects.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first,
-              code.type == .qr, let text = code.stringValue, !text.isEmpty else { return }
-        // 刚被拒过的同一个码 5 秒内不再重复弹：给用户留时间移开镜头或点相册。
-        if let lastRejectedText, let lastRejectedAt, text == lastRejectedText,
-           Date().timeIntervalSince(lastRejectedAt) < 5 { return }
-        handled = true
-        stopScanning()
-        onScanned?(text)
+    /// 连续自动对焦/曝光 + 弱光增强 + 近焦放大：Pro 机型最近对焦距离较远，
+    /// 不放大拍近处的仪表二维码容易糊。做法与作者 App 一致。
+    private func configureCamera(_ device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isLowLightBoostSupported {
+                device.automaticallyEnablesLowLightBoostWhenAvailable = true
+            }
+            applyNearFocusZoom(device)
+            device.unlockForConfiguration()
+        } catch {}
     }
 
-    /// 记下刚被拒的码（直播扫码 5 秒内不再对同一个码弹提示）。
-    func noteRejected(_ text: String) {
-        lastRejectedText = text
-        lastRejectedAt = Date()
+    /// 适配 Pro 机型较远最近对焦距离：自动适度放大，站在对焦距离外即可清晰拍满车机二维码。
+    private func applyNearFocusZoom(_ device: AVCaptureDevice) {
+        let minimumFocus = Float(device.minimumFocusDistance)
+        guard minimumFocus > 0 else { return }
+        let halfFOV = device.activeFormat.videoFieldOfView * .pi / 360
+        guard halfFOV > 0 else { return }
+        let codeDistance = (20 / 0.68) / tan(halfFOV)
+        guard codeDistance > 0, codeDistance < minimumFocus else { return }
+        let zoom = min(CGFloat(minimumFocus / codeDistance), device.activeFormat.videoMaxZoomFactor, 3.0)
+        device.videoZoomFactor = max(1.0, zoom)
+    }
+
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject],
+                         from connection: AVCaptureConnection) {
+        // 拍屏摩尔纹很容易读错一两个字符：解析失败不报错、不关页，只等 1.6 秒再试，
+        // 等读到干净的码再交出去。作者 App 就是这么做的，之前咱们是读错一次就整页报错。
+        guard !handled, Date() >= cooldownUntil else { return }
+        let texts = metadataObjects
+            .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
+            .filter { $0.type == .qr }
+            .compactMap { $0.stringValue }
+            .filter { !$0.isEmpty }
+        guard !texts.isEmpty else { return }
+        for text in texts {
+            if ZeehoQRBinding.parse(text) != nil {
+                handled = true
+                stopScanning()
+                onScanned?(text)
+                return
+            }
+        }
+        cooldownUntil = Date().addingTimeInterval(1.6)
+        statusLabel.text = CWL("读到的码不是极核二维码，正在重试…")
+        statusLabel.isHidden = false
     }
 
     /// 解析失败后留在扫码页重试：清掉已处理标记，继续直播扫码。
@@ -260,6 +305,11 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
                     self.showAlbumError(CWL("这张照片里没有识别到二维码，请换一张更清晰的正对照片。"))
                     return
                 }
+                // 相册识别也先验解析：不是绑定码就留在扫码页提示，不关页、不弹大窗。
+                guard ZeehoQRBinding.parse(text) != nil else {
+                    self.showAlbumError(CWL("这张照片里的二维码不是极核仪表的绑定码，请确认拍的是仪表上“打开 ZEEHO APP 扫码连接”那个码。"))
+                    return
+                }
                 self.handled = true
                 self.stopScanning()
                 self.onScanned?(text)
@@ -267,42 +317,71 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         }
     }
 
-    /// 先用 Vision（对屏幕摩尔纹、倾斜更稳），再用 CoreImage 兜底。只读图，不存图。
+    /// 相册识别：对拍屏照片做多版本尝试。仪表是 TFT 屏，手机拍屏自带摩尔纹，
+    /// 单次识别很容易读错一两个字符（能读出码、但解析失败），所以按顺序试：
+    /// 原图 → 中央裁切放大 → 黑白高对比 → 黑白高对比+裁切放大；
+    /// 每个版本先 Vision 再 CoreImage。只读图，不存图。
     private func decodeQR(from image: UIImage) -> String? {
-        if let text = decodeQRWithVision(from: image) { return text }
-        return decodeQRWithCoreImage(from: image)
+        guard let base = image.cgImage else { return nil }
+        for variant in qrVariants(base: base) {
+            if let text = decodeQRWithVision(cgImage: variant) { return text }
+            if let text = decodeQRWithCoreImage(cgImage: variant) { return text }
+        }
+        return nil
     }
 
-    private func decodeQRWithVision(from image: UIImage) -> String? {
-        guard let cgImage = image.cgImage else { return nil }
+    /// 识别用的图像版本：原图、裁切放大、黑白高对比、黑白高对比+裁切放大。
+    private func qrVariants(base: CGImage) -> [CGImage] {
+        let context = CIContext()
+        func render(_ ci: CIImage) -> CGImage? { context.createCGImage(ci, from: ci.extent) }
+        var out: [CGImage] = [base]
+        let baseCI = CIImage(cgImage: base)
+        if let cropped = render(cropped(baseCI, fraction: 0.72)),
+           let scaled = render(scaled(CIImage(cgImage: cropped), factor: 2)) { out.append(scaled) }
+        if let monoCI = monochrome(baseCI), let mono = render(monoCI) {
+            out.append(mono)
+            if let cropped = render(cropped(monoCI, fraction: 0.72)),
+               let scaled = render(scaled(CIImage(cgImage: cropped), factor: 2)) { out.append(scaled) }
+        }
+        return out
+    }
+
+    private func cropped(_ image: CIImage, fraction: CGFloat) -> CIImage {
+        let e = image.extent
+        let w = e.width * fraction, h = e.height * fraction
+        return image.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+    }
+
+    private func scaled(_ image: CIImage, factor: CGFloat) -> CIImage {
+        image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+    }
+
+    /// 黑白 + 高对比：压掉拍屏摩尔纹的彩色干扰，只留黑白模块。
+    private func monochrome(_ image: CIImage) -> CIImage? {
+        guard let noir = CIFilter(name: "CIPhotoEffectNoir") else { return nil }
+        noir.setValue(image, forKey: kCIInputImageKey)
+        guard let out = noir.outputImage,
+              let controls = CIFilter(name: "CIColorControls") else { return nil }
+        controls.setValue(out, forKey: kCIInputImageKey)
+        controls.setValue(0, forKey: kCIInputSaturationKey)
+        controls.setValue(1.6, forKey: kCIInputContrastKey)
+        return controls.outputImage
+    }
+
+    private func decodeQRWithVision(cgImage: CGImage) -> String? {
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
-        let handler = VNImageRequestHandler(cgImage: cgImage,
-                                            orientation: cgOrientation(from: image.imageOrientation),
-                                            options: [:])
+        // 二维码本身旋转无关，方向固定 .up 即可；各版本图都按这个方向试。
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         guard (try? handler.perform([request])) != nil else { return nil }
         return request.results?.compactMap { $0 as? VNBarcodeObservation }.first?.payloadStringValue
     }
 
-    private func decodeQRWithCoreImage(from image: UIImage) -> String? {
-        guard let ciImage = CIImage(image: image),
-              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+    private func decodeQRWithCoreImage(cgImage: CGImage) -> String? {
+        let ciImage = CIImage(cgImage: cgImage)
+        guard let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                         options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else { return nil }
         return detector.features(in: ciImage).compactMap { ($0 as? CIQRCodeFeature)?.messageString }.first
-    }
-
-    private func cgOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
-        switch orientation {
-        case .up: return .up
-        case .down: return .down
-        case .left: return .left
-        case .right: return .right
-        case .upMirrored: return .upMirrored
-        case .downMirrored: return .downMirrored
-        case .leftMirrored: return .leftMirrored
-        case .rightMirrored: return .rightMirrored
-        @unknown default: return .up
-        }
     }
 
     /// 相册识别失败：提示一句，直播扫码继续（handled 保持 false，可再试）。
