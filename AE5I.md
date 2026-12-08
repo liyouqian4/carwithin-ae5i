@@ -286,3 +286,23 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   正文提示附上诊断日志）。诊断与实验、关于保留。
 - `SupportViews.swift` 里的 DeveloperSupportViewController /
   ContributionsViewController 现在没入口了，但文件还留着，能编译，不用管。
+
+## 车把按键透传（2026-12-07，固件 AE5_i 1.0.1 实测后合入）
+
+- 仪表固件 AE5_i 1.0.1 确实会转发车把按键：诊断日志
+  `CarWithin-diagnostics-db067bfa.txt` 里有两条 `[输入诊断] 会话控制 0x00010350`，
+  都是 `{"code":4177,"type":2}`（下键按下）。原厂 V1.01.11 一条都不发。
+- 接线：`TailingConnection`（PXC 会话，不是 `PxcConnection`）收 0x10350 / 0x10490 /
+  辅通道 0x20 type-4 → `ZeehoOutput.Session` 转发 → `NativeReceiver` 持有的
+  `ZeehoKeyTranslator`（`App/ZeehoKeyTranslator.swift`，由 ZYNPG_JH 安卓版移植，
+  常量、码表、默认映射照搬安卓版）→ 现成的 `NativeReceiver.press()`（HID / Siri）。
+- 默认映射：上=旋钮上一项、下=旋钮下一项、SET=选择、BACK=返回；
+  `*` 短按无动作（安卓的应用内市场在 iOS 无对应项）、双击播放/暂停、长按 Siri。
+- 实测适配：固件**只发 type 2 按下帧，不发 type 0 松开帧**，
+  所以每条按下帧只触发一次动作，不启动计时器连发（否则一次点按会多发最多 30 次）；
+  `*` 键的短按/双击/长按全部按超时兜底（280ms / 450ms）。
+  按住连发靠固件重复发按下帧实现。`[输入诊断]` 日志行保留，方便以后查帧。
+- 待确认：朋友一次测试里只收到下键两条，上（4176）、BACK（1044）、SET（4208）
+  一条都没到——可能是两次会话都只有 20 秒左右就 TCP 54 断了（按键时会话已断），
+  也可能是 BACK 被仪表本地消费（按 BACK 退出 CarPlay 回主界面，帧不转发）。
+  需一次干净的逐键测试（一次一键、间隔 2 秒、记下每个键的时间）再确认哪些键会转发。

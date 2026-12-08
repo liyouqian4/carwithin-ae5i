@@ -35,6 +35,10 @@ final class TailingConnection: @unchecked Sendable {
     private let ports: TailingPorts
     private let identityProvider: () throws -> TailingIdentity
     private let log: (String) -> Void
+    /// 车把按键事件出口：仪表 PXC 发来的按键帧经翻译器处理后从这里出去。
+    /// 调用方（ZeehoOutput.Session）把它接到 NativeReceiver 的按键翻译器。
+    /// nil = 只记日志、不转发（默认）。
+    private let onKeyEvent: ((ZeehoKeyEvent) -> Void)?
     private let condition = NSCondition()
     private var resources: [TailingSocket] = []
     private var timers: [DispatchSourceTimer] = []
@@ -54,9 +58,11 @@ final class TailingConnection: @unchecked Sendable {
 
     init(localIP: String, targetIP: String, profile: TailingDisplayProfile, phone: TailingPhoneInfo,
          ports: TailingPorts = .ios, identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
+         onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
          log: @escaping (String) -> Void) {
         self.localIP = localIP; self.targetIP = targetIP; self.profile = profile; self.phone = phone
         self.ports = ports; self.identityProvider = identityProvider; self.log = log
+        self.onKeyEvent = onKeyEvent
     }
 
     @discardableResult
@@ -315,6 +321,22 @@ final class TailingConnection: @unchecked Sendable {
                 continue
             case 0x20021, 0x20031, 0x204c1, 0x20491, 0x20051, 0x20591, 0x205a1, 0x70000001:
                 continue // 回应不再回应，避免往返循环。
+            case 0x10350 where isZeeho:
+                // 车把按键帧：JSON {"code":…,"type":…}。先记日志（与之前行为一致），再解析转发。
+                // 实测（固件 AE5_i 1.0.1）：只发 type 2 按下帧，不发 type 0 松开帧。
+                logInput(String(format: "会话控制 0x%08x", request.command), request.payload)
+                if let object = try? TailingProtocol.object(request.payload),
+                   let code = object["code"] as? Int, let type = object["type"] as? Int {
+                    onKeyEvent?(.pxcButton(code: code, type: type))
+                } else {
+                    log("0x10350 载荷不是 {code,type} JSON，已忽略")
+                }
+                continue
+            case 0x10490 where isZeeho:
+                // SwitchFront：仪表要求切回 CarPlay 前台。
+                logInput(String(format: "会话控制 0x%08x", request.command), request.payload)
+                onKeyEvent?(.switchFront)
+                continue
             default:
                 // 车上按键可能从这条通道下来。先记录原始帧，不认识的命令只记日志、不中断会话，
                 // 方便确认真实字段格式（诊断用，不改变既有行为）。
@@ -435,8 +457,11 @@ final class TailingConnection: @unchecked Sendable {
             case 0x60:
                 response = 0x61; payload = try TailingProtocol.json(["supportFunction": 0])
             case 0x20:
-                // 仪表屏触摸/按键事件：当前只记录原始载荷，拿到真实帧后再决定转发方式。
+                // 仪表屏触摸/按键事件：eventType 4 时是按键（keyValue 在载荷偏移 8），先记日志再转发。
                 logInput("反控触摸 0x20", request.payload)
+                if request.payload.count >= 10, request.payload.uint16LE(0) == 4 {
+                    onKeyEvent?(.systemKey(Int(request.payload.uint16LE(8))))
+                }
                 continue
             default:
                 response = 0x7f02

@@ -64,6 +64,11 @@ final class NativeReceiver {
     private var generation = UUID()
     private var airPlayIdentity: AirPlayCredentials?
     private let zeeho = ZeehoOutput()
+    /// 车把按键翻译器：仪表 PXC 发来的按键帧 → CarPlay HID（`press()`）。
+    /// 固件 AE5_i 1.0.1 实测只发按下帧、无松开帧，翻译器按单帧触发（见 ZeehoKeyTranslator）。
+    private lazy var keyTranslator = ZeehoKeyTranslator(
+        onControl: { [weak self] control in self?.press(control) },
+        log: { [weak self] in self?.log($0) })
     var onZeehoState: ((String) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
@@ -102,7 +107,8 @@ final class NativeReceiver {
                     sourceSize: InstrumentFrameSize(width: configuration.width, height: configuration.height), phone: phone,
                     onState: { [weak self] in self?.onZeehoState?($0) },
                     onLog: { [weak self] in self?.log($0) },
-                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) })
+                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) },
+                    onKeyEvent: { [weak self] event in self?.keyTranslator.handle(event) })
             }
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }
             catch { self.fail(CWL("AirPlay 身份创建失败：{1}", [String(describing: error.localizedDescription)])); return }
