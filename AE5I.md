@@ -306,3 +306,70 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   一条都没到——可能是两次会话都只有 20 秒左右就 TCP 54 断了（按键时会话已断），
   也可能是 BACK 被仪表本地消费（按 BACK 退出 CarPlay 回主界面，帧不转发）。
   需一次干净的逐键测试（一次一键、间隔 2 秒、记下每个键的时间）再确认哪些键会转发。
+
+## 扫码自动连车机 Wi-Fi + 待命模式（2026-12-07，未真机验证）
+
+- 扫码页：首页“极核仪表连接”卡片上加了“扫码连接”入口，用
+  `AVFoundation` 相机扫仪表上的二维码（`App/ZeehoQRScan.swift`，
+  `Info.plist` 加了 `NSCameraUsageDescription`）。
+  只接受 `zhbackend.zeehoev.com` 的 `/app_download/` 链接且必须带
+  ssid + pwd，其他内容一律拒绝并提示。二维码原文和 Wi-Fi 密码
+  不记日志、不存任何地方，密码只用于当次入网调用。
+- 自动连 Wi-Fi：`NEHotspotConfigurationManager` 入网，
+  `joinOnce = false`（持久加入，iOS 把 ZEEHO 网络记进系统已知网络，
+  以后靠近车机自动连）。权限 `com.apple.developer.networking.HotspotConfiguration`
+  已加进 `App/TDSCarKit.entitlements`（原有 wifi-info 保留）。
+  注意接线：`generate_project.py` 里 `CODE_SIGN_ENTITLEMENTS` 指向
+  `$(TDS_WIFI_ENTITLEMENTS)`，之前这个变量在仓库里从未定义过，
+  本次在 `generate_project.py` 里把它定为 `App/TDSCarKit.entitlements`，
+  `TDSCarKit.xcodeproj/project.pbxproj` 也同步改了（CI 每次都会重新生成工程）。
+  CI 是 unsigned 构建，加 entitlement 不影响编译；权限真正生效靠
+  轻松签重签时用的配置文件——卖家称已在签名用的 App ID 上打开
+  Hotspot Configuration，但是否已重新生成配置文件并重签尚未确认，
+  必须装重签后的新包才能验证。
+- 一次绑定：扫码+入网成功后，只把 SSID（以及 MAC / 机型，仅用于显示）
+  存进 UserDefaults，密码绝不存。首页扫码入口在已绑定时显示
+  “已绑定：ZEEHO-b73faa”，不再提示扫码；只有未绑定、或点“重新绑定”
+  时才扫。之后每次骑行：iOS 自动连 Wi-Fi → App 自动发现 PXC →
+  待命模式等按 SET，不需要再扫码。
+- 待命模式（默认关）：设置 → 输出设置 → “待命模式：按 SET 再投屏”
+  （UserDefaults 键 `zeehoStandbyMode`）。开启时，PXC 握手和媒体协商
+  成功后先不发视频，保持 PXC 连接，界面显示“已连接，等待按 SET 进入投屏”，
+  并出现“直接开始投屏 / 取消待命”两个按钮。收到 SET 键帧
+  （0x10350，code 4208）时开始投屏，这次 SET 被待命消费掉，
+  不再转发成 CarPlay 的 SELECT；投屏开始后，后续 SET 恢复原有行为。
+  会话中途断开（TCP 54 等）时回到空闲状态并提示原因；点“取消待命”
+  或主界面的“停止 CarPlay”也能退出待命。关闭待命时，连上就直接投屏，
+  与原来行为一致。
+- 实现位置：`App/ZeehoOutput.swift`（`Session.start` 里握手成功后、
+  发视频前加待命等待循环，0.1 秒轮询开始/取消/断开）；
+  `App/NativeReceiver.swift`（`handleKeyEvent` 拦截待命中的 SET，
+  `beginCasting()` 供“直接开始投屏”调用）；
+  `App/ReceiverViewController.swift`（扫码入口、绑定状态、待命开关、
+  待命按钮）；`App/ReceiverConfiguration.swift`（`zeehoStandbyMode` 字段）。
+
+### 测试步骤（朋友真机）
+
+1. 装重签后的新包（确认卖家已重新生成配置文件并重签，旧包没有热点权限）。
+2. 第一次：打开 App，点首页“扫码连接”，扫仪表上的二维码，
+   在系统提示里点“加入”，看到“绑定成功”；首页应显示“已绑定：ZEEHO-b73faa”。
+   然后点“启动本机 CarPlay”，确认能投屏。
+3. 第二次（验证免扫码）：把车机断电重开 / 手机离开再靠近车机，
+   不扫码，直接点“启动本机 CarPlay”，确认 iOS 自动连上车机 Wi-Fi 并投屏。
+4. 待命模式：设置 → 输出设置 → 打开“待命模式：按 SET 再投屏”，
+   点“启动本机 CarPlay”，确认连上后显示“已连接，等待按 SET 进入投屏”
+   且没有画面；按仪表 SET，确认开始投屏；再按 SET，确认恢复成 CarPlay 的选择；
+   点“直接开始投屏”确认不用按 SET 也能进；待命时点“取消待命”确认回到空闲。
+5. 入网失败时：App 会显示系统返回的错误；如果手机已经连上车机 Wi-Fi，
+   直接点启动即可（不用重复扫码）。
+
+### 待确认（需真机验证）
+
+- 不发视频帧时，仪表是否一直保持已连接状态并显示 SET 入口——这是待命模式的
+  核心假设；如果仪表在无视频帧时很快断开或回二维码界面，待命模式需要改成
+  推迟发“开始投屏通知”（0x20590）而不是只停视频发送。
+- 轻松签重签是否真的把 Hotspot Configuration 权限带进包里（卖家只说
+  “打开的”，是否重新生成配置文件并重签尚未确认）。
+- SET 键帧在待命态是否一定到达（之前只在投屏中收到过 0x10350 帧）。
+- 扫码后系统是否弹“加入 Wi-Fi”确认框（iOS 版本行为），以及已在车机 Wi-Fi
+  上时重复扫码是否直接成功。

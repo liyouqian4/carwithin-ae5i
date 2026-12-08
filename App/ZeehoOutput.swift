@@ -23,7 +23,10 @@ final class ZeehoOutput {
                videoMode: ZeehoVideoMode = .transcode, sourceSize: InstrumentFrameSize? = nil,
                phone: TailingPhoneInfo, onState: @escaping (String) -> Void,
                onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void,
-               onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil) {
+               onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
+               standbyMode: Bool = false,
+               onStandby: ((Bool) -> Void)? = nil,
+               onStandbyFailure: ((String) -> Void)? = nil) {
         stop()
         // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
         // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
@@ -44,7 +47,8 @@ final class ZeehoOutput {
                            prioritizeQuality: profile.prioritizesEncodingQuality,
                            profileLevel: level, encodeProfileName: encodeProfile.title, phone: phone,
                            onState: onState, onLog: onLog, requestKeyframe: requestKeyframe,
-                           onKeyEvent: onKeyEvent)
+                           onKeyEvent: onKeyEvent, standbyMode: standbyMode,
+                           onStandby: onStandby, onStandbyFailure: onStandbyFailure)
         session = next
         let overlay = bmsImage, configuration = bmsConfiguration
         queue.async {
@@ -57,6 +61,12 @@ final class ZeehoOutput {
         guard codec == .h264 else { return }
         session?.append(data, keyframe: keyframe)
     }
+
+    /// 待命模式：对外暴露“是否正等 SET”，供按键入口拦截 SET 用。
+    var isStandbyWaiting: Bool { session?.isStandbyWaiting ?? false }
+
+    /// 待命模式：用户点“直接开始投屏”时调用，进入视频发送。
+    func beginCasting() { session?.beginCasting() }
 
     func stop() {
         guard let previous = session else { return }
@@ -114,13 +124,23 @@ final class ZeehoOutput {
         private var lastReply: Double?
         private var sentPicture = false
         private var status = ""
+        /// 待命模式：连上仪表后先不发视频，等 SET 再开始。默认关。
+        private let standbyMode: Bool
+        private let onStandby: ((Bool) -> Void)?
+        private let onStandbyFailure: ((String) -> Void)?
+        /// 待命模式状态（lock 保护）：released = 已收到 SET 或点了“直接开始投屏”；
+        /// parked = 当前正等 SET。
+        private var standbyReleased = false
+        private var standbyParked = false
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
              frameRate: ZeehoFrameRate,
              videoMode: ZeehoVideoMode, sourceSize: InstrumentFrameSize, bitrate: Int,
              prioritizeQuality: Bool, profileLevel: CFString, encodeProfileName: String,
              phone: TailingPhoneInfo, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-             requestKeyframe: @escaping () -> Void, onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil) {
+             requestKeyframe: @escaping () -> Void, onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
+             standbyMode: Bool = false, onStandby: ((Bool) -> Void)? = nil,
+             onStandbyFailure: ((String) -> Void)? = nil) {
             self.queue = queue
             self.frameRate = frameRate
             self.sourceSize = sourceSize
@@ -128,6 +148,9 @@ final class ZeehoOutput {
             self.prioritizeQuality = prioritizeQuality
             self.profileLevel = profileLevel
             self.encodeProfileName = encodeProfileName
+            self.standbyMode = standbyMode
+            self.onStandby = onStandby
+            self.onStandbyFailure = onStandbyFailure
             // AE5i 私人版：永远兼容转码，不走直传。
             self.usesRelay = false
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
@@ -154,6 +177,16 @@ final class ZeehoOutput {
             }
         }
 
+        /// 待命模式：是否正等 SET（按键入口用它判断要不要拦截 SET）。
+        var isStandbyWaiting: Bool {
+            lock.withLock { standbyMode && standbyParked && !cancelled }
+        }
+
+        /// 待命模式：收到 SET 或用户点“直接开始投屏”时调用，进入视频发送。
+        func beginCasting() {
+            lock.withLock { standbyReleased = true }
+        }
+
         func start() {
             report(CWL("正在连接极核仪表…"))
             DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -161,6 +194,30 @@ final class ZeehoOutput {
                     let size = try connection.start()
                     guard active else { return }
                     report("仪表已连接 · \(size)，等待 CarPlay 画面…")
+                    if standbyMode {
+                        // 待命模式：握手和媒体协商已通过，但先不发视频，等仪表按 SET 再开始。
+                        // 保持 PXC 连接，心跳照常；仪表不发 SET 时可点“直接开始投屏”。
+                        report(CWL("已连接，等待按 SET 进入投屏…"))
+                        onLog(CWL("待命模式：已连接仪表，等待仪表按 SET 开始投屏；也可点“直接开始投屏”"))
+                        onStandby?(true)
+                        lock.withLock { standbyParked = true }
+                        var released = false
+                        var disconnected: Error?
+                        while active && !released {
+                            if lock.withLock({ standbyReleased }) { released = true; break }
+                            do { try connection.checkHealth() } catch { disconnected = error; break }
+                            Thread.sleep(forTimeInterval: 0.1)
+                        }
+                        lock.withLock { standbyParked = false }
+                        onStandby?(false)
+                        if let disconnected {
+                            let message = CWL("极核连接失败：{1}", [String(describing: disconnected.localizedDescription)])
+                            onStandbyFailure?(message)
+                            throw disconnected
+                        }
+                        guard active, released else { return }
+                        onLog(CWL("待命模式：已开始投屏"))
+                    }
                     if isRelaying, sourceSize != size {
                         lock.withLock { usesRelay = false }
                         onLog("直传尺寸 \(sourceSize) 与仪表 \(size) 不同，本次改用兼容转码")

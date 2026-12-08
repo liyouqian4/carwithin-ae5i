@@ -108,6 +108,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// “自动查找仪表 IP”开关（AE5i 仍用它：开 = PXC 自动发现仪表，不填 IP；
     /// 关 = 手动填仪表 IP）。名字带 zeeho62 是历史遗留，别误删。
     private let zeeho62AutomaticSwitch = UISwitch()
+    /// 待命模式开关（默认关）：开 = 连上仪表后先不投屏，等仪表按 SET 再开始。
+    private let zeehoStandbySwitch = UISwitch()
+    /// 扫码连接入口与绑定状态（极核仪表连接卡片上）。
+    private let qrScanButton = UIButton(type: .system)
+    private let qrBindingLabel = UILabel()
+    /// 待命中的操作按钮：直接开始投屏 / 取消待命。
+    private let standbyButtons = UIStackView()
+    private let startCastingButton = UIButton(type: .system)
+    private let cancelStandbyButton = UIButton(type: .system)
     private var usesAutomaticZeehoAddress: Bool { zeeho62AutomaticSwitch.isOn }
     private var activeZeehoAddressField: UITextField { zeehoAddressField }
     private func updateZeehoStatus(_ message: String) {
@@ -278,6 +287,33 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             instructions: CWL("若仪表没出画，保持本 App 运行，去极核 APP 打开仪表投屏导航，出画后立刻切回。"), status: zeehoCardStatus)
         stack.addArrangedSubview(zeehoCard)
 
+        // 扫码连接：一次绑定，之后 iOS 靠近车机自动连 Wi-Fi，不用每次扫。
+        qrBindingLabel.font = .preferredFont(forTextStyle: .footnote)
+        qrBindingLabel.textColor = .secondaryLabel
+        qrBindingLabel.numberOfLines = 0
+        qrBindingLabel.adjustsFontForContentSizeCategory = true
+        qrScanButton.configuration = .bordered()
+        qrScanButton.setTitle(CWL("扫码连接"), for: .normal)
+        qrScanButton.setImage(UIImage(systemName: "qrcode.viewfinder"), for: .normal)
+        qrScanButton.addTarget(self, action: #selector(scanQRCode), for: .touchUpInside)
+        let qrRow = UIStackView(arrangedSubviews: [qrBindingLabel, qrScanButton])
+        qrRow.axis = .horizontal; qrRow.spacing = 12; qrRow.alignment = .center
+        zeehoCard.addArrangedSubview(qrRow)
+        refreshQRBinding()
+
+        // 待命模式：等 SET 时才出现；平时隐藏。
+        startCastingButton.configuration = .filled()
+        startCastingButton.setTitle(CWL("直接开始投屏"), for: .normal)
+        startCastingButton.addTarget(self, action: #selector(startCastingNow), for: .touchUpInside)
+        cancelStandbyButton.configuration = .bordered()
+        cancelStandbyButton.setTitle(CWL("取消待命"), for: .normal)
+        cancelStandbyButton.addTarget(self, action: #selector(cancelStandby), for: .touchUpInside)
+        standbyButtons.axis = .horizontal; standbyButtons.spacing = 10; standbyButtons.distribution = .fillEqually
+        standbyButtons.addArrangedSubview(startCastingButton)
+        standbyButtons.addArrangedSubview(cancelStandbyButton)
+        standbyButtons.isHidden = true
+        zeehoCard.addArrangedSubview(standbyButtons)
+
 
 
 
@@ -382,6 +418,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onZeehoState = { [weak self] message in
             guard let self, self.running, self.outputMode.zeehoProfile != nil else { return }
             self.updateZeehoStatus(message)
+        }
+        receiver.onZeehoStandby = { [weak self] waiting in
+            self?.setStandbyUI(waiting)
+        }
+        receiver.onZeehoStandbyFailure = { [weak self] message in
+            guard let self, self.running else { return }
+            self.log(message)
+            self.stop()
+            self.statusLabel.text = message
         }
         receiver.onCarUIRequested = { [weak self] in
             guard let self else { return }
@@ -620,6 +665,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         config.zeehoProfile = .zeehoAE5i
         config.zeehoFrameRate = selectedZeehoAE5iFrameRate
         config.zeehoVideoMode = .transcode
+        config.zeehoStandbyMode = zeehoStandbySwitch.isOn
         config.zeehoBitrate = selectedZeehoAE5iBitrate
         config.zeehoEncodeProfile = selectedZeehoAE5iEncodeProfile
         config.zeehoAutomaticAddress = usesAutomaticZeehoAddress
@@ -842,6 +888,76 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             passwordStatus.text = CWL("已删除 Wi-Fi 预设“{1}”", [String(describing: ssid)])
         } catch { passwordStatus.text = CWL("无法删除 Wi-Fi 预设：{1}", [String(describing: error.localizedDescription)]) }
     }
+    // MARK: - 扫码连接与待命模式
+
+    /// 首页扫码入口状态：已绑定显示 SSID，未绑定提示扫码；绑定一次后不再提示扫码。
+    private func refreshQRBinding() {
+        if let ssid = ZeehoBindingStore.boundSSID {
+            qrBindingLabel.text = CWL("已绑定：{1}", [String(describing: ssid)])
+            qrScanButton.setTitle(CWL("重新绑定"), for: .normal)
+        } else {
+            qrBindingLabel.text = CWL("未绑定车机 Wi-Fi：扫一次码，以后自动连")
+            qrScanButton.setTitle(CWL("扫码连接"), for: .normal)
+        }
+    }
+
+    @objc private func scanQRCode() {
+        guard !running, !waitingForNetwork else {
+            alert(CWL("请先停止 CarPlay"), CWL("扫码绑定请在停止状态下进行。"))
+            return
+        }
+        let scanner = ZeehoQRScannerViewController()
+        scanner.onCancelled = { [weak self] in self?.dismiss(animated: true) }
+        scanner.onScanned = { [weak self] text in
+            guard let self else { return }
+            self.dismiss(animated: true) { self.handleScannedQR(text) }
+        }
+        present(UINavigationController(rootViewController: scanner), animated: true)
+    }
+
+    /// 扫码结果：只接受极核后台链接并解析出 Wi-Fi 名和密码；密码只用于当次入网，绝不保存、不记日志。
+    private func handleScannedQR(_ text: String) {
+        guard let binding = ZeehoQRBinding.parse(text) else {
+            log(CWL("扫码未识别：不是极核仪表的二维码"))
+            alert(CWL("不是极核二维码"), CWL("请扫描极核仪表上的二维码（“打开 ZEEHO APP 扫码连接”那个）。用相机直接扫、浏览器打开都会报错，那是正常的。"))
+            return
+        }
+        // 只记 Wi-Fi 名，不记二维码原文和密码。
+        log(CWL("已扫到极核二维码，正在加入 Wi-Fi“{1}”…", [String(describing: binding.ssid)]))
+        statusLabel.text = CWL("正在加入车机 Wi-Fi“{1}”…", [String(describing: binding.ssid)])
+        ZeehoWiFiJoiner.join(ssid: binding.ssid, passphrase: binding.passphrase) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.log(CWL("加入车机 Wi-Fi 失败：{1}", [String(describing: error.localizedDescription)]))
+                self.alert(CWL("加入 Wi-Fi 失败"), CWL("系统返回：{1}\n\n如果手机已经连上“{2}”，直接点“启动本机 CarPlay”即可；否则请在系统设置里手动连这个 Wi-Fi 再启动。", [String(describing: error.localizedDescription), String(describing: binding.ssid)]))
+                self.statusLabel.text = CWL("加入 Wi-Fi 失败，请手动连接后重试")
+                return
+            }
+            // 绑定成功：只存 SSID / MAC / 机型，密码绝不存。以后 iOS 靠近车机自动连，不用再扫。
+            ZeehoBindingStore.save(ssid: binding.ssid, mac: binding.mac, model: binding.model)
+            self.refreshQRBinding()
+            self.log(CWL("已加入车机 Wi-Fi“{1}”，绑定完成", [String(describing: binding.ssid)]))
+            self.statusLabel.text = CWL("已加入车机 Wi-Fi，点“启动本机 CarPlay”开始投屏")
+            self.alert(CWL("绑定成功"), CWL("已加入车机 Wi-Fi“{1}”，以后靠近车机 iPhone 会自动连，不用再扫码。点“启动本机 CarPlay”即可投屏。", [String(describing: binding.ssid)]))
+        }
+    }
+
+    /// 待命 UI：等 SET 时显示“直接开始投屏 / 取消待命”，其余时间隐藏。
+    private func setStandbyUI(_ waiting: Bool) {
+        standbyButtons.isHidden = !waiting
+        if waiting { statusLabel.text = CWL("已连接仪表，等待按 SET 进入投屏") }
+    }
+
+    @objc private func startCastingNow() {
+        log(CWL("待命模式：手动开始投屏"))
+        receiver.beginCasting()
+    }
+
+    @objc private func cancelStandby() {
+        log(CWL("已取消待命"))
+        stop()
+    }
+
     private func saveSettings(_ config: ReceiverConfiguration) -> Bool {
         let saveWiFi = needsNetworkDetails
         do { if saveWiFi { try WiFiCredentials.save(config.password, for: config.ssid) } }
@@ -1072,6 +1188,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         clearStartupHint()
         running = false
         sessionHasVehicleButton = false
+        standbyButtons.isHidden = true
         pictureInPicture.stop(); keepAlive.stop(); skippedLocalVideo = false
         hideFullscreen(); videoActions.isHidden = true; controlBar.isHidden = true
         displayedVideo = false; didRequestImmediatePiP = false
@@ -1125,6 +1242,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func setEditing(_ value: Bool) {
         [nameField, ipField, ssidField, passwordField, channelField].forEach { $0.isEnabled = value }
         openNetworkSwitch.isEnabled = value
+        qrScanButton.isEnabled = value
         [iconSizeControl, carButtonSwitch].forEach { $0.isEnabled = value }
         driveControl.isEnabled = value
         transportProbeButton.isEnabled = value
@@ -1264,6 +1382,8 @@ extension ReceiverViewController {
         zeehoAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         zeeho62AutomaticSwitch.isOn = defaults.object(forKey: "zeeho62AutomaticAddress") as? Bool ?? true
         zeeho62AutomaticSwitch.addTarget(self, action: #selector(zeehoAutomaticAddressChanged), for: .valueChanged)
+        zeehoStandbySwitch.isOn = defaults.bool(forKey: "zeehoStandbyMode")
+        zeehoStandbySwitch.addTarget(self, action: #selector(zeehoStandbyChanged), for: .valueChanged)
         let savedAE5iFrameRate = ZeehoFrameRate(rawValue: defaults.integer(forKey: "zeehoAE4iFrameRate")) ?? .fps25
         zeehoAE5iFrameRateControl.selectedSegmentIndex = ZeehoFrameRate.allCases.firstIndex(of: savedAE5iFrameRate) ?? 0
         zeehoAE5iFrameRateControl.addTarget(self, action: #selector(zeehoAE5iSettingsChanged), for: .valueChanged)
@@ -1305,6 +1425,10 @@ extension ReceiverViewController {
     @objc private func zeehoAutomaticAddressChanged() {
         UserDefaults.standard.set(zeeho62AutomaticSwitch.isOn, forKey: "zeeho62AutomaticAddress")
         refreshVideoOutputSummary()
+        reloadVisibleSettings()
+    }
+    @objc private func zeehoStandbyChanged() {
+        UserDefaults.standard.set(zeehoStandbySwitch.isOn, forKey: "zeehoStandbyMode")
         reloadVisibleSettings()
     }
     @objc private func receiverNameChanged() {
@@ -1715,6 +1839,7 @@ extension ReceiverViewController {
         page(CWL("输出设置")) { [unowned self] in
             var rows: [SettingsRow] = []
             rows.append(.control("自动查找仪表 IP", icon: ("network", .systemBlue), zeeho62AutomaticSwitch))
+            rows.append(.control(CWL("待命模式：按 SET 再投屏"), icon: ("pause.circle", .systemTeal), zeehoStandbySwitch))
             rows.append(.info(CWL("画面规格"), CWL("AE5i 上报 1024×488（原厂）或 1024×600（改版全屏）· 兼容转码 · 一比一，不缩放")))
             rows.append(.control(CWL("仪表目标帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), zeehoAE5iFrameRateControl))
             rows.append(.control(CWL("编码码率"), icon: ("speedometer", .systemOrange), zeehoAE5iBitrateControl))
@@ -1727,7 +1852,7 @@ extension ReceiverViewController {
                 rows.append(.field(CWL("仪表 IP 地址"), activeZeehoAddressField, placeholder: "192.168.0.1"))
             }
             rows.append(.note(zeehoStatus))
-            return [SettingsSection(CWL("极核 AE5i 6.2 寸"), footer: CWL("先在极核 CarPlay点“启动本机 CarPlay”。若仪表没出画，保持极核 CarPlay运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
+            return [SettingsSection(CWL("极核 AE5i 6.2 寸"), footer: CWL("先在极核 CarPlay点“启动本机 CarPlay”。若仪表没出画，保持极核 CarPlay运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。待命模式：连上仪表后先不投屏，等仪表上按 SET 再开始；仪表不发 SET 时，点首页的“直接开始投屏”。默认关闭，关闭时连上就直接投屏。"), rows)]
         }
     }
 

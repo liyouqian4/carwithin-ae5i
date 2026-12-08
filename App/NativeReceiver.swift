@@ -70,6 +70,10 @@ final class NativeReceiver {
         onControl: { [weak self] control in self?.press(control) },
         log: { [weak self] in self?.log($0) })
     var onZeehoState: ((String) -> Void)?
+    /// 待命模式状态变化（主线程回调）：true = 已连接、等 SET；false = 已开始投屏或已退出待命。
+    var onZeehoStandby: ((Bool) -> Void)?
+    /// 待命模式下会话中途断开（仪表断开等）：调用方回到空闲状态并提示。
+    var onZeehoStandbyFailure: ((String) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
     var onLog: ((String) -> Void)?
@@ -108,7 +112,14 @@ final class NativeReceiver {
                     onState: { [weak self] in self?.onZeehoState?($0) },
                     onLog: { [weak self] in self?.log($0) },
                     requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) },
-                    onKeyEvent: { [weak self] event in self?.keyTranslator.handle(event) })
+                    onKeyEvent: { [weak self] event in self?.handleKeyEvent(event) },
+                    standbyMode: configuration.zeehoStandbyMode,
+                    onStandby: { [weak self] waiting in
+                        DispatchQueue.main.async { self?.onZeehoStandby?(waiting) }
+                    },
+                    onStandbyFailure: { [weak self] message in
+                        DispatchQueue.main.async { self?.onZeehoStandbyFailure?(message) }
+                    })
             }
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }
             catch { self.fail(CWL("AirPlay 身份创建失败：{1}", [String(describing: error.localizedDescription)])); return }
@@ -189,6 +200,21 @@ final class NativeReceiver {
         log(message); stopOnQueue()
         DispatchQueue.main.async { [weak self] in self?.onFailure?() }
     }
+    /// 车把按键入口：待命模式下，SET（0x10350 code 4208 按下）是“开始投屏”的触发器，
+    /// 被待命消费掉，不再转发成 CarPlay 的 SELECT；投屏开始后，后续 SET 恢复原有行为。
+    private func handleKeyEvent(_ event: ZeehoKeyEvent) {
+        if zeeho.isStandbyWaiting,
+           case .pxcButton(let code, let type) = event, code == 4208, type != 0 {
+            log(CWL("待命模式：仪表按了 SET，开始投屏"))
+            zeeho.beginCasting()
+            return
+        }
+        keyTranslator.handle(event)
+    }
+
+    /// 待命模式：用户点“直接开始投屏”时调用。
+    func beginCasting() { zeeho.beginCasting() }
+
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.

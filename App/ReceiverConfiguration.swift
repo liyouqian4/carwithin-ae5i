@@ -20,6 +20,8 @@ struct ReceiverConfiguration {
     let deviceID: String
     var zeehoAddress: String?
     var zeehoAutomaticAddress = false
+    /// 待命模式：连上仪表后先不发视频，等仪表按 SET 再开始投屏。默认关。
+    var zeehoStandbyMode = false
     var zeehoProfile: TailingDisplayProfile = .zeehoAE5i
     var zeehoFrameRate: ZeehoFrameRate = .fps25
     var zeehoVideoMode: ZeehoVideoMode = .transcode
