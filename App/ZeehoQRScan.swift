@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreImage
 import NetworkExtension
+import PhotosUI
 import UIKit
 
 /// 极核二维码解析结果。
@@ -73,7 +75,7 @@ enum ZeehoWiFiJoiner {
 }
 
 /// 相机扫码页：只扫 QR 码，扫到后把原文交给调用方解析（原文含 Wi-Fi 密码，调用方不得记日志）。
-final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate, PHPickerViewControllerDelegate {
     /// 扫到二维码原文时调用一次（调用方负责解析、入网和关闭本页）。
     var onScanned: ((String) -> Void)?
     var onCancelled: (() -> Void)?
@@ -110,6 +112,12 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
+        // 相机对不上焦时的备用路：先用系统相机拍一张仪表二维码照片，再从相册选它识别。
+        let albumButton = UIButton(configuration: .filled())
+        albumButton.setTitle(CWL("从相册选择二维码"), for: .normal)
+        albumButton.addAction(UIAction { [weak self] _ in self?.presentPhotoPicker() }, for: .touchUpInside)
+        albumButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(albumButton)
         let frameSize = min(view.bounds.width, view.bounds.height) * 0.68
         NSLayoutConstraint.activate([
             hint.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
@@ -119,7 +127,10 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
             frame.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             frame.widthAnchor.constraint(equalToConstant: frameSize),
             frame.heightAnchor.constraint(equalToConstant: frameSize),
-            statusLabel.topAnchor.constraint(equalTo: frame.bottomAnchor, constant: 24),
+            albumButton.topAnchor.constraint(equalTo: frame.bottomAnchor, constant: 24),
+            albumButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            albumButton.heightAnchor.constraint(equalToConstant: 48),
+            statusLabel.topAnchor.constraint(equalTo: albumButton.bottomAnchor, constant: 16),
             statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)
         ])
@@ -202,5 +213,48 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         handled = true
         stopScanning()
         onScanned?(text)
+    }
+
+    /// 从相册选一张已拍好的仪表二维码照片识别（相机对不上焦时的备用路）。
+    /// PHPicker 是系统进程选图，不需要相册权限；照片只用来当场识别，不保存。
+    private func presentPhotoPicker() {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .images
+        configuration.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        dismiss(animated: true)
+        guard !handled, let itemProvider = results.first?.itemProvider,
+              itemProvider.canLoadObject(ofClass: UIImage.self) else { return }
+        itemProvider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
+            DispatchQueue.main.async {
+                guard let self, let image = object as? UIImage else { return }
+                guard let text = self.decodeQR(from: image), !text.isEmpty else {
+                    self.showAlbumError(CWL("这张照片里没有识别到二维码，请换一张更清晰的正对照片。"))
+                    return
+                }
+                self.handled = true
+                self.stopScanning()
+                self.onScanned?(text)
+            }
+        }
+    }
+
+    /// 用 CoreImage 在静态照片里找 QR 码（只读图，不存图）。
+    private func decodeQR(from image: UIImage) -> String? {
+        guard let ciImage = CIImage(image: image),
+              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else { return nil }
+        return detector.features(in: ciImage).compactMap { ($0 as? CIQRCodeFeature)?.messageString }.first
+    }
+
+    /// 相册识别失败：提示一句，直播扫码继续（handled 保持 false，可再试）。
+    private func showAlbumError(_ message: String) {
+        statusLabel.text = message
+        statusLabel.isHidden = false
     }
 }

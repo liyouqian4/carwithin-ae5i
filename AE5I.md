@@ -316,6 +316,10 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   只接受 `zhbackend.zeehoev.com` 的 `/app_download/` 链接且必须带
   ssid + pwd，其他内容一律拒绝并提示。二维码原文和 Wi-Fi 密码
   不记日志、不存任何地方，密码只用于当次入网调用。
+  扫码页下方还有“从相册选择二维码”按钮：相机对不上焦时，先用系统
+  相机拍一张仪表二维码照片，再从相册选它识别（`PHPicker`，不需要
+  相册权限，照片只用来当场识别，不保存；识别不到会提示换一张更清晰
+  的正对照片，直播扫码继续）。
 - 自动连 Wi-Fi：`NEHotspotConfigurationManager` 入网，
   `joinOnce = false`（持久加入，iOS 把 ZEEHO 网络记进系统已知网络，
   以后靠近车机自动连）。权限 `com.apple.developer.networking.HotspotConfiguration`
