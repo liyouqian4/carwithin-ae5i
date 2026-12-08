@@ -109,11 +109,30 @@ enum TailingDisplayProfile: Equatable, Sendable {
 
     var isZeeho: Bool { true }
 
-    /// CarPlay starts producing frames before the instrument reports its media dimensions.
+    /// 上次会话仪表上报的画面尺寸（UserDefaults 持久化）。
+    /// CarPlay 源画面必须在会话开始前定好，而仪表尺寸要到媒体协商才知道，
+    /// 所以用上次记住的尺寸做计划；没记过时默认原厂 1024×488。
+    /// 仪表换固件改尺寸后，第一次仍按旧尺寸出（上下或左右留黑边），
+    /// 本次协商会更新记录，下次会话即满屏。
+    static var rememberedSize: InstrumentFrameSize {
+        let defaults = UserDefaults.standard
+        let size = InstrumentFrameSize(width: defaults.integer(forKey: "zeehoLastDisplayWidth"),
+                                       height: defaults.integer(forKey: "zeehoLastDisplayHeight"))
+        return Self.zeehoAE5i.outputSize(for: size) ?? InstrumentFrameSize(width: 1024, height: 488)
+    }
+
+    /// 媒体协商拿到仪表上报尺寸后记下来，供下次会话做画面计划。
+    /// 只认 AE5i 的两种尺寸，其他值不记。
+    static func rememberReportedSize(_ size: InstrumentFrameSize) {
+        guard Self.zeehoAE5i.outputSize(for: size) != nil else { return }
+        UserDefaults.standard.set(size.width, forKey: "zeehoLastDisplayWidth")
+        UserDefaults.standard.set(size.height, forKey: "zeehoLastDisplayHeight")
+    }
+
+    /// CarPlay starts producing frames before the instrument reports its media dimensions,
+    /// so plan from the last reported size; without a record, default to stock 1024×488.
     var preferredSize: InstrumentFrameSize {
-        // 默认按原厂 1024×488 起；仪表上报后以协商尺寸为准，
-        // 改版固件上报 1024×600 时编码器会按上报尺寸重建。
-        InstrumentFrameSize(width: 1024, height: 488)
+        Self.rememberedSize
     }
 
     /// 编码码率随仪表输出像素数放大。AE5i 用 2.5 Mbit/s 基准。

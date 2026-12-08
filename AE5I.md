@@ -41,6 +41,12 @@
   码率倍数 1（自动码率约 2.5 Mbit/s）。`outputSize(for:)` 只认仪表上报的
   1024×488，其他尺寸直接拒绝，不悄悄缩放——选错入口或固件变了就当场报错，
   别出黑画面。
+  - 2026-12-08：`outputSize(for:)` 也接受 **1024×600**（第三方 AE5_i 1.0.1
+    全屏投屏）。CarPlay 源画面跟上次仪表上报的尺寸走
+    （`rememberedSize`，UserDefaults 持久化 `zeehoLastDisplayWidth/Height`），
+    媒体协商拿到尺寸后 `rememberReportedSize` 记下来；没记过默认 1024×488。
+    仪表换固件改尺寸后，第一次仍按旧尺寸出（留黑边），本次协商更新记录，
+    下次会话即满屏——源尺寸必须在会话开始前定好，当次改不了。
 - `App/ReceiverViewController.swift`：输出菜单新增 **“极核 AE5i 6.2 寸（1024×488）”**，
   排在 AE4i 后面；复用 AE4i 的帧率 / 码率 / 档位控件，默认 **25 FPS / 自动码率 /
   Baseline**，自动查找仪表 IP。**但 AE5i 不进 `pausesLocalPreviewWhenInactive`**：

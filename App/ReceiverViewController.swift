@@ -565,10 +565,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func reloadVisibleSettings() {
         (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
     }
-    /// AE5i 私人版：画面永远是 1024×488 一比一，帧率取 AE5i 设置。
+    /// AE5i 私人版：CarPlay 源画面跟上次仪表上报的尺寸走（原厂 1024×488，
+    /// 第三方 AE5_i 1.0.1 是 1024×600），满屏出画不留黑边；帧率取 AE5i 设置。
+    /// 源尺寸必须在会话开始前定好，仪表本次上报的尺寸要到媒体协商才知道，
+    /// 所以第一次仍按上次的出，本次协商完会更新记录，下次会话即满屏。
     private func planDisplay() -> DisplayPlan {
         let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
-        return DisplayPlan(width: 1024, height: 488, fps: selectedZeehoAE5iFrameRate.sourceFPS,
+        let size = TailingDisplayProfile.rememberedSize
+        return DisplayPlan(width: size.width, height: size.height, fps: selectedZeehoAE5iFrameRate.sourceFPS,
                            codec: .h264, iconWidthMM: icon)
     }
     private func updateVideoAspect() {

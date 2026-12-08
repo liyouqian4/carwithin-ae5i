@@ -483,6 +483,8 @@ final class TailingConnection: @unchecked Sendable {
                 }
                 mediaSize = size
                 condition.unlock()
+                // 记下仪表上报的尺寸，下次会话 CarPlay 源画面直接按这个出，满屏不留黑边。
+                TailingDisplayProfile.rememberReportedSize(size)
                 payload = TailingProtocol.mediaConfiguration(size: size, h264: isZeeho)
                 response = 0x11
                 log("媒体身份回显校验通过，仪表报告 \(reported)，回应 \(isZeeho ? "H.264" : "JPEG") / \(size)")

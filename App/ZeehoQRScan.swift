@@ -96,6 +96,9 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
     private let statusLabel = UILabel()
     /// 解析失败后的重试冷却：读错一两个字符很常见（拍屏摩尔纹），1.6 秒内不再重复试同一个坏读。
     private var cooldownUntil = Date.distantPast
+    /// 上次把扫码解析失败记进诊断日志的时间：直播每 1.6 秒重试一次，
+    /// 不节流会把日志刷满；每 10 秒最多记一次就够诊断用。
+    private var lastScanFailLogAt = Date.distantPast
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -271,6 +274,12 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         cooldownUntil = Date().addingTimeInterval(1.6)
         statusLabel.text = CWL("读到的码不是极核二维码，正在重试…")
         statusLabel.isHidden = false
+        // 扫码失败要进诊断日志（之前没记，导出日志看不到扫码失败）：
+        // 只记摘要（长度/前缀/参数名），不含任何参数值和二维码原文；每 10 秒最多记一次。
+        if let first = texts.first, Date().timeIntervalSince(lastScanFailLogAt) >= 10 {
+            lastScanFailLogAt = Date()
+            LocalDiagnosticLog.append("扫码解析失败：\(ZeehoQRBinding.safeSummary(first))")
+        }
     }
 
     /// 解析失败后留在扫码页重试：清掉已处理标记，继续直播扫码。
@@ -302,11 +311,13 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
             DispatchQueue.main.async {
                 guard let self, let image = object as? UIImage else { return }
                 guard let text = self.decodeQR(from: image), !text.isEmpty else {
+                    LocalDiagnosticLog.append("相册扫码：未识别到二维码")
                     self.showAlbumError(CWL("这张照片里没有识别到二维码，请换一张更清晰的正对照片。"))
                     return
                 }
                 // 相册识别也先验解析：不是绑定码就留在扫码页提示，不关页、不弹大窗。
                 guard ZeehoQRBinding.parse(text) != nil else {
+                    LocalDiagnosticLog.append("相册扫码解析失败：\(ZeehoQRBinding.safeSummary(text))")
                     self.showAlbumError(CWL("这张照片里的二维码不是极核仪表的绑定码，请确认拍的是仪表上“打开 ZEEHO APP 扫码连接”那个码。"))
                     return
                 }
