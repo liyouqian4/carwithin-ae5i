@@ -1,7 +1,9 @@
 import Foundation
 
 /// Buttons CarWithin can press on the iPhone's behalf. Raw values are the browser message names.
-enum CarPlayControl: String, CaseIterable {
+/// 车把按键的动作。`Codable` / `Equatable` 是给 `ZeehoKeyMapConfig` 用的
+///（按键映射要存进 UserDefaults）；无关联值，编译器自动合成。
+enum CarPlayControl: String, CaseIterable, Codable, Equatable {
     case home, back, select, knobPrevious, knobNext
     case previous, playPause, next
     case siri, hookSwitch
