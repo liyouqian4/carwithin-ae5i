@@ -362,6 +362,9 @@ final class TailingConnection: @unchecked Sendable {
             case 0x10350 where isZeeho:
                 // 车把按键帧：JSON {"code":…,"type":…}。先记日志（与之前行为一致），再解析转发。
                 // 实测（固件 AE5_i 1.0.1）：只发 type 2 按下帧，不发 type 0 松开帧。
+                // 2026-12-08 实测：连按 3 次只收到第 1 帧——仪表在等收件确认才发松开帧/下一帧。
+                // 这里不再 continue，落到底部的 replyControl 回 0x10351 收件确认（空载荷，
+                // 与 0x10000/0x20000 等只 break 的情况一致），让仪表继续发后续按键。
                 logInput(String(format: "会话控制 0x%08x", request.command), request.payload)
                 if let object = try? TailingProtocol.object(request.payload),
                    let code = object["code"] as? Int, let type = object["type"] as? Int {
@@ -369,7 +372,7 @@ final class TailingConnection: @unchecked Sendable {
                 } else {
                     log("0x10350 载荷不是 {code,type} JSON，已忽略")
                 }
-                continue
+                break
             case 0x10490 where isZeeho:
                 // SwitchFront：仪表要求切回 CarPlay 前台。
                 logInput(String(format: "会话控制 0x%08x", request.command), request.payload)
