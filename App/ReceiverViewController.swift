@@ -1005,7 +1005,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let boundSSID = ZeehoBindingStore.boundSSID ?? ""
             for _ in 0..<30 { // 每 0.5 秒查一次，最多 15 秒
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled, let self, !self.running else { return }
+                guard !Task.isCancelled, !self.running else { return }
                 if !boundSSID.isEmpty {
                     if await self.currentWiFiSSID() == boundSSID {
                         self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
@@ -1018,7 +1018,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     return
                 }
             }
-            guard !Task.isCancelled, let self, !self.running else { return }
+            guard !Task.isCancelled, !self.running else { return }
             self.log(CWL("[蓝牙唤醒] 15 秒内没等到车机 Wi-Fi，请手动打开 App 点「启动本机 CarPlay」"))
             ZeehoBLEWake.postNotification(title: CWL("极核 CarPlay 等待 Wi-Fi"),
                 body: CWL("已连上车机蓝牙，但还没连上车机 Wi-Fi。请打开 App 点「启动本机 CarPlay」。"))

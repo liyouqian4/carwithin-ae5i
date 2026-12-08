@@ -263,6 +263,7 @@ final class NativeReceiver {
             case .next: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.next.rawValue]), release: Data([0]))
             case .siri: media.requestSiri()
             case .hookSwitch: media.pressHID(CarPlayInfo.HID.telephony, Data([CarPlayInfo.TelephonyKey.hookSwitch.rawValue]), release: Data([0]))
+            case .exitCasting: break // 已在上方拦截，不会走到这里；补全 switch 穷举
             }
         }
     }
