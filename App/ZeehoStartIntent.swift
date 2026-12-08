@@ -23,7 +23,7 @@ struct StartZeehoCarPlayIntent: AppIntent {
 struct ZeehoAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: StartZeehoCarPlayIntent(),
-                    phrases: ["启动极核 CarPlay"],
+                    phrases: ["用 ${applicationName} 启动投屏"],
                     shortTitle: "启动极核 CarPlay",
                     systemImageName: "car.fill")
     }
