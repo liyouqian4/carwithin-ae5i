@@ -319,7 +319,9 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   扫码页下方还有“从相册选择二维码”按钮：相机对不上焦时，先用系统
   相机拍一张仪表二维码照片，再从相册选它识别（`PHPicker`，不需要
   相册权限，照片只用来当场识别，不保存；识别不到会提示换一张更清晰
-  的正对照片，直播扫码继续）。
+  的正对照片，直播扫码继续）。相册识别先用 Vision（对屏幕摩尔纹、
+  倾斜更稳），再用 CoreImage 兜底。扫错码后留在扫码页，点“好”可直接
+  重试（再扫或再从相册选），同一个错码 5 秒内不再重复弹。
 - 自动连 Wi-Fi：`NEHotspotConfigurationManager` 入网，
   `joinOnce = false`（持久加入，iOS 把 ZEEHO 网络记进系统已知网络，
   以后靠近车机自动连）。权限 `com.apple.developer.networking.HotspotConfiguration`

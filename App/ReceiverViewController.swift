@@ -935,20 +935,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         let scanner = ZeehoQRScannerViewController()
         scanner.onCancelled = { [weak self] in self?.dismiss(animated: true) }
-        scanner.onScanned = { [weak self] text in
-            guard let self else { return }
-            self.dismiss(animated: true) { self.handleScannedQR(text) }
+        scanner.onScanned = { [weak self, weak scanner] text in
+            guard let self, let scanner else { return }
+            // 解析失败：留在扫码页，提示后点“好”可直接重试（再扫或再从相册选），不用重进。
+            guard let binding = ZeehoQRBinding.parse(text) else {
+                self.log(CWL("扫码未识别：不是极核仪表的二维码"))
+                scanner.noteRejected(text)
+                let alert = UIAlertController(title: CWL("不是极核二维码"),
+                    message: CWL("请扫描极核仪表上的二维码（“打开 ZEEHO APP 扫码连接”那个）。用相机直接扫、浏览器打开都会报错，那是正常的。"),
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: CWL("好"), style: .default) { _ in scanner.resetForRetry() })
+                scanner.present(alert, animated: true)
+                return
+            }
+            self.dismiss(animated: true) { self.joinScannedWiFi(binding) }
         }
         present(UINavigationController(rootViewController: scanner), animated: true)
     }
 
-    /// 扫码结果：只接受极核后台链接并解析出 Wi-Fi 名和密码；密码只用于当次入网，绝不保存、不记日志。
-    private func handleScannedQR(_ text: String) {
-        guard let binding = ZeehoQRBinding.parse(text) else {
-            log(CWL("扫码未识别：不是极核仪表的二维码"))
-            alert(CWL("不是极核二维码"), CWL("请扫描极核仪表上的二维码（“打开 ZEEHO APP 扫码连接”那个）。用相机直接扫、浏览器打开都会报错，那是正常的。"))
-            return
-        }
+    /// 扫码绑定：加入车机 Wi-Fi（密码只用于当次入网，绝不保存、不记日志），成功后只存 SSID / MAC / 机型。
+    private func joinScannedWiFi(_ binding: ZeehoQRBinding) {
         // 只记 Wi-Fi 名，不记二维码原文和密码。
         log(CWL("已扫到极核二维码，正在加入 Wi-Fi“{1}”…", [String(describing: binding.ssid)]))
         statusLabel.text = CWL("正在加入车机 Wi-Fi“{1}”…", [String(describing: binding.ssid)])

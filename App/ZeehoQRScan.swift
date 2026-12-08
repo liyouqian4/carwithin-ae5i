@@ -3,6 +3,7 @@ import CoreImage
 import NetworkExtension
 import PhotosUI
 import UIKit
+import Vision
 
 /// 极核二维码解析结果。
 ///
@@ -84,6 +85,9 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var handled = false
     private let statusLabel = UILabel()
+    /// 刚被拒的码：直播扫码 5 秒内不再对同一个码重复弹提示，给用户留时间移开镜头或点相册。
+    private var lastRejectedText: String?
+    private var lastRejectedAt: Date?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -210,14 +214,33 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         guard !handled,
               let code = metadataObjects.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first,
               code.type == .qr, let text = code.stringValue, !text.isEmpty else { return }
+        // 刚被拒过的同一个码 5 秒内不再重复弹：给用户留时间移开镜头或点相册。
+        if let lastRejectedText, let lastRejectedAt, text == lastRejectedText,
+           Date().timeIntervalSince(lastRejectedAt) < 5 { return }
         handled = true
         stopScanning()
         onScanned?(text)
     }
 
+    /// 记下刚被拒的码（直播扫码 5 秒内不再对同一个码弹提示）。
+    func noteRejected(_ text: String) {
+        lastRejectedText = text
+        lastRejectedAt = Date()
+    }
+
+    /// 解析失败后留在扫码页重试：清掉已处理标记，继续直播扫码。
+    func resetForRetry() {
+        handled = false
+        statusLabel.isHidden = true
+        startRunning()
+    }
+
     /// 从相册选一张已拍好的仪表二维码照片识别（相机对不上焦时的备用路）。
     /// PHPicker 是系统进程选图，不需要相册权限；照片只用来当场识别，不保存。
     private func presentPhotoPicker() {
+        // 之前直播扫到错码也不影响相册识别：清掉标记、停掉直播。
+        handled = false
+        stopScanning()
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
         configuration.filter = .images
         configuration.selectionLimit = 1
@@ -244,12 +267,42 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         }
     }
 
-    /// 用 CoreImage 在静态照片里找 QR 码（只读图，不存图）。
+    /// 先用 Vision（对屏幕摩尔纹、倾斜更稳），再用 CoreImage 兜底。只读图，不存图。
     private func decodeQR(from image: UIImage) -> String? {
+        if let text = decodeQRWithVision(from: image) { return text }
+        return decodeQRWithCoreImage(from: image)
+    }
+
+    private func decodeQRWithVision(from image: UIImage) -> String? {
+        guard let cgImage = image.cgImage else { return nil }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cgImage: cgImage,
+                                            orientation: cgOrientation(from: image.imageOrientation),
+                                            options: [:])
+        guard (try? handler.perform([request])) != nil else { return nil }
+        return request.results?.compactMap { $0 as? VNBarcodeObservation }.first?.payloadStringValue
+    }
+
+    private func decodeQRWithCoreImage(from image: UIImage) -> String? {
         guard let ciImage = CIImage(image: image),
               let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                         options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else { return nil }
         return detector.features(in: ciImage).compactMap { ($0 as? CIQRCodeFeature)?.messageString }.first
+    }
+
+    private func cgOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch orientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
     }
 
     /// 相册识别失败：提示一句，直播扫码继续（handled 保持 false，可再试）。
