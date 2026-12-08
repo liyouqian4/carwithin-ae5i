@@ -20,7 +20,15 @@ struct ZeehoQRBinding {
     let model: String?
 
     /// 只接受极核后台的 app_download 链接，且必须带 ssid + pwd；其他内容一律拒绝。
+    /// 先严格按 URL 解析；严格失败时再宽松取参（见 parseLenient）——拍屏摩尔纹
+    /// 可能读错无关参数里的一个字符，导致整条 URL 不合法，但 ssid/pwd 本身是对的。
     static func parse(_ text: String) -> ZeehoQRBinding? {
+        if let strict = parseStrict(text) { return strict }
+        return parseLenient(text)
+    }
+
+    /// 严格解析：整条必须是合法 URL，且 ssid/pwd 非空。
+    private static func parseStrict(_ text: String) -> ZeehoQRBinding? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text), url.scheme == "https",
               url.host == "zhbackend.zeehoev.com", url.path == "/app_download/",
@@ -32,12 +40,54 @@ struct ZeehoQRBinding {
         return ZeehoQRBinding(ssid: ssid, passphrase: passphrase, mac: params["mac"], model: params["modelid"])
     }
 
+    /// 宽松解析（兜底）：严格 URL 解析失败时，按子串直接取 ssid/pwd。
+    /// 拍屏摩尔纹可能读错无关参数里的一个字符，导致整条 URL 不合法；
+    /// 只要前缀对、ssid 是 ZEEHO- 开头、pwd 非空，就认。作者 App 也是宽松取参，
+    /// 所以它一次就扫上，而严格解析会被无关参数里的一个错字卡住。
+    private static func parseLenient(_ text: String) -> ZeehoQRBinding? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix("https://zhbackend.zeehoev.com/app_download/") else { return nil }
+        guard let ssid = queryValue(t, name: "ssid"),
+              ssid.hasPrefix("ZEEHO-"), !ssid.isEmpty else { return nil }
+        guard let pwd = queryValue(t, name: "pwd"), !pwd.isEmpty else { return nil }
+        return ZeehoQRBinding(ssid: ssid, passphrase: pwd,
+                              mac: queryValue(t, name: "mac"),
+                              model: queryValue(t, name: "modelid"))
+    }
+
+    /// 从原始文本里按 `name=value` 取值（到下一个 `&` 或结尾），并做 percent-decode。
+    /// 不要求整条是合法 URL，所以无关参数读错一个字符也不影响。
+    private static func queryValue(_ text: String, name: String) -> String? {
+        guard let range = text.range(of: name + "=") else { return nil }
+        let rest = text[range.upperBound...]
+        let end = rest.firstIndex(of: "&") ?? rest.endIndex
+        let raw = String(rest[..<end])
+        return raw.removingPercentEncoding ?? raw
+    }
+
     /// 诊断用摘要：只说长度、极核前缀和参数名是否齐全，绝不含任何参数值、也不含二维码原文。
     /// 用在解析失败的日志里，下次再报“不是极核二维码”时能分清是读错了字符还是扫错了码。
     static func safeSummary(_ text: String) -> String {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixOK = t.hasPrefix("https://zhbackend.zeehoev.com/app_download/")
         return "长度 \(t.count)，极核前缀：\(prefixOK ? "是" : "否")，含 ssid 参数：\(t.contains("ssid=") ? "是" : "否")，含 pwd 参数：\(t.contains("pwd=") ? "是" : "否")"
+    }
+
+    /// 解析失败到哪一步（诊断用）：只说哪道检查不过，不含任何参数值和二维码原文。
+    /// 长度 171、前缀对、ssid/pwd 都在却解析失败时，就靠它定位是 URL 坏了、query 坏了、
+    /// 还是某个参数值为空（拍屏摩尔纹读错一个分隔符就会这样）。
+    static func parseFailureReason(_ text: String) -> String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: t) else { return "URL 创建失败（有非法字符）" }
+        guard url.scheme == "https" else { return "scheme 不是 https" }
+        guard url.host == "zhbackend.zeehoev.com" else { return "host 不符" }
+        guard url.path == "/app_download/" else { return "path 不符" }
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return "query 解析失败" }
+        var params: [String: String] = [:]
+        for item in items { if let value = item.value { params[item.name] = value } }
+        guard let ssid = params["ssid"], !ssid.isEmpty else { return "ssid 为空或缺失" }
+        guard let pwd = params["pwd"], !pwd.isEmpty else { return "pwd 为空或缺失" }
+        return "解析成功（不应出现）"
     }
 }
 
@@ -275,10 +325,10 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         statusLabel.text = CWL("读到的码不是极核二维码，正在重试…")
         statusLabel.isHidden = false
         // 扫码失败要进诊断日志（之前没记，导出日志看不到扫码失败）：
-        // 只记摘要（长度/前缀/参数名），不含任何参数值和二维码原文；每 10 秒最多记一次。
+        // 只记摘要（长度/前缀/参数名）和失败到哪一步，不含任何参数值和二维码原文；每 10 秒最多记一次。
         if let first = texts.first, Date().timeIntervalSince(lastScanFailLogAt) >= 10 {
             lastScanFailLogAt = Date()
-            LocalDiagnosticLog.append("扫码解析失败：\(ZeehoQRBinding.safeSummary(first))")
+            LocalDiagnosticLog.append("扫码解析失败：\(ZeehoQRBinding.safeSummary(first))；原因：\(ZeehoQRBinding.parseFailureReason(first))")
         }
     }
 
@@ -317,7 +367,7 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
                 }
                 // 相册识别也先验解析：不是绑定码就留在扫码页提示，不关页、不弹大窗。
                 guard ZeehoQRBinding.parse(text) != nil else {
-                    LocalDiagnosticLog.append("相册扫码解析失败：\(ZeehoQRBinding.safeSummary(text))")
+                    LocalDiagnosticLog.append("相册扫码解析失败：\(ZeehoQRBinding.safeSummary(text))；原因：\(ZeehoQRBinding.parseFailureReason(text))")
                     self.showAlbumError(CWL("这张照片里的二维码不是极核仪表的绑定码，请确认拍的是仪表上“打开 ZEEHO APP 扫码连接”那个码。"))
                     return
                 }

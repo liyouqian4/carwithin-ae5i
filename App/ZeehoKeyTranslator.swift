@@ -15,21 +15,15 @@ import Foundation
 /// 固件**只发 type 2 按下帧，不发 type 0 松开帧**（整个会话两条 0x10350 都是
 /// `{"code":4177,"type":2}`，无 0x10490、无 0x20）。所以：
 /// 2026-12-08 补充：连按 3 次只收到第 1 帧——原因是 App 没回 0x10351 收件确认，
-/// 仪表在等确认才发松开帧/下一帧。`TailingConnection` 现已回确认，松开帧可能开始出现；
-/// 下面的松开路径（type 0）本来就按安卓逻辑写好了，收到即生效。
-/// - 每条按下帧就是一次完整按键：上/下/SET/BACK 按帧触发一次，**不启动计时器连发**——
-///   否则一次点按会在 400ms 后开始连发、最多多发 30 次。按住连发靠固件重复发按下帧实现。
-/// - `*` 键的短按/双击/长按全部按超时兜底：单击动作在 280ms 双击窗口结束时触发，
-///   长按动作在 450ms 超时触发；如果固件某天开始发松开帧，松开路径仍按安卓逻辑处理。
-/// - 已知局限：固件不发松开帧时，无法区分“点按”和“按住”——按住 `*` 超过 450ms 时，
-///   短按动作会在 280ms 先触发，长按动作不再重复触发（一次手势只发一个动作）。
-///   默认映射下短按是退出投屏，所以按住 `*` 超过 280ms 也会退出投屏，长按 Siri 只有
-///   在 280ms 内没触发短按时才可能——实测中 `*` 要么点一下退出，要么按住 450ms 出 Siri，
-///   两者靠按住时长区分，按住超过 280ms 仍会先退出（见下）。
-/// - `*` 短按默认是退出投屏（`.exitCasting`）：280ms 双击窗口一过就触发；
-///   想按 Siri 要按住 450ms——但 280ms 时短按已先触发退出，所以默认映射下
-///   长按 Siri 实际上很难触发（除非先双击再按住）。这是单帧超时兜底的固有限制，
-///   不是 bug；要 Siri 请点控制栏的 Siri 按钮或用 CarPlay 里的 Siri。
+/// 仪表在等确认才发松开帧/下一帧。`TailingConnection` 现已回确认，松开帧已开始出现
+/// （日志 a8f663b1/327fb5e1：上/下/SET/BACK 都是按下+松开成对到）；
+/// 下面的松开路径按安卓逻辑处理，收到即生效。
+/// - 上/下键：每条按下帧发一次动作；按住不放时 App 自己连发（400ms 后开始，
+///   每 150ms 一次，最多 30 次，松开即停），可以快速翻页。
+/// - `*` 键：短按/双击/长按靠松开帧区分——按下后 450ms 还按着就发长按（默认 Siri），
+///   450ms 内松开是点按（配了双击就等 280ms 看第二按）。按住 450ms 出 Siri，
+///   点一下仍是退出投屏。依赖松开帧；固件不发松开帧时，点按不发短按、按住 450ms 发长按。
+/// - `*` 短按默认是退出投屏（`.exitCasting`）；长按是 Siri（`.siri`），双击是播放/暂停。
 enum ZeehoKeyEvent {
     /// PXC 控制通道 0x10350：type 0 = 松开，1 或 2 = 按下（两者等同处理）。
     case pxcButton(code: Int, type: Int)
@@ -87,6 +81,12 @@ final class ZeehoKeyTranslator {
     private static let customLeftLongDelay: TimeInterval = 0.450
     /// `*` 键双击等待窗口。
     private static let doubleTapWindow: TimeInterval = 0.280
+    /// 上/下键按住连发：首次延迟（点按后按住多久开始连发）。
+    private static let repeatInitialDelay: TimeInterval = 0.400
+    /// 上/下键按住连发：连发间隔。
+    private static let repeatInterval: TimeInterval = 0.150
+    /// 上/下键按住连发：单次按住最多连发次数（防失控）。
+    private static let repeatMaxCount = 30
     /// SystemKey / SwitchFront 回声抑制窗口（秒）。
     private static let echoWindow: TimeInterval = 0.55
 
@@ -112,9 +112,19 @@ final class ZeehoKeyTranslator {
     private var singleTapWork: DispatchWorkItem?
     private var longPressFired = false
     private var singleTapPending = false
-    /// 280ms 窗口内短按动作已触发。固件不发松开帧时，一次手势只发一个动作：
-    /// 短按先触发后，长按不再重复触发。
-    private var shortFired = false
+    /// `*` 键当前是否按着（按下帧到松开帧之间）。固件 1.0.1 在 0x10351 回执后
+    /// 会发松开帧，靠它区分“点按”和“按住”，长按 Siri 才有机会触发。
+    private var customStarHeld = false
+    /// 双击刚触发，紧接着的松开不要再排一次短按。
+    private var doubleJustFired = false
+    /// 上/下键按住连发的待发任务（松开即取消）。
+    private var repeatWork: DispatchWorkItem?
+    /// 正在连发的按键 code（只认上/下键）。
+    private var repeatCode: Int?
+    /// 正在连发的动作。
+    private var repeatAction: CarPlayControl?
+    /// 本次按住已连发次数。
+    private var repeatCount = 0
     private var lastEchoValue: Int?
     private var lastEchoAt: Date?
 
@@ -158,26 +168,61 @@ final class ZeehoKeyTranslator {
     private func handlePXCButton(code: Int, type: Int) {
         if code == Code.customStar { handleCustomLeftButton(type: type); return }
         if type == 0 {
-            // 松开：固件 AE5_i 1.0.1 实测不发这一帧；收到时无需处理
-            // （上/下键不启动计时器连发，见下）。
+            // 松开：上/下键取消按住连发。
+            if code == Code.up || code == Code.down { cancelRepeat() }
             return
         }
         // type == 1 或 2：按下。两者在安卓代码里完全等同处理，区别未确认（须实车抓包）。
-        // 固件只发单帧按下、无松开帧，所以每帧只发一次动作，不启动计时器连发——
-        // 否则一次点按会在 400ms 后开始连发、最多多发 30 次。
-        // 按住连发靠固件重复发按下帧实现（每帧一次，与安卓的连发效果一致）。
-        if let action = mapPXCButton(code: code) { emit(action); return }
+        // 上/下键：先发一次动作，再启动按住连发（400ms 后开始，每 150ms 一次，
+        // 最多 30 次，松开即停）——长按住不放可以快速翻页。其他键每帧只发一次动作。
+        if let action = mapPXCButton(code: code) {
+            emit(action)
+            if code == Code.up || code == Code.down {
+                cancelRepeat()
+                repeatCode = code
+                repeatAction = action
+                repeatCount = 0
+                scheduleRepeatTick(code: code, action: action, delay: Self.repeatInitialDelay)
+            }
+            return
+        }
         if let knob = repeatableDirection(code: code) { emit(knob); return }
         log(String(format: "未知 PXC 按键 code 0x%04x，已忽略", code))
     }
 
+    /// 上/下键按住连发的下一跳：到时还按着就再发一次动作，并排下一跳；
+    /// 松开（cancelRepeat）或满 30 次即停。
+    private func scheduleRepeatTick(code: Int, action: CarPlayControl, delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.repeatCode == code else { return }
+            self.repeatCount += 1
+            guard self.repeatCount <= Self.repeatMaxCount else { return }
+            self.emit(action)
+            self.scheduleRepeatTick(code: code, action: action, delay: Self.repeatInterval)
+        }
+        repeatWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelRepeat() {
+        repeatWork?.cancel()
+        repeatWork = nil
+        repeatCode = nil
+        repeatAction = nil
+        repeatCount = 0
+    }
+
     /// `*` 键三态：短按 / 双击 / 长按。
     ///
-    /// 固件 AE5_i 1.0.1 只发按下帧、无松开帧，所以短按/长按全部按超时兜底：
-    /// - 按下后 280ms 内再按一次 → 双击，立即触发；
-    /// - 按下后 280ms 无第二按 → 短按动作触发（默认无动作）；
-    /// - 按下后 450ms 无第二按 → 长按动作触发（默认 Siri）。
-    /// 如果固件某天开始发松开帧，松开路径仍按安卓逻辑处理（松开时立即结算短按）。
+    /// 固件 1.0.1 在 0x10351 回执后会发松开帧（type 0），所以短按/长按靠松开帧区分，
+    /// 不再靠 280ms 超时先发短按：
+    /// - 按下后 450ms 还按着 → 长按动作触发（默认 Siri），松开时不再发短按；
+    /// - 450ms 内松开 → 点按：配了双击就等 280ms 看有没有第二按（有则双击，无则短按），
+    ///   没配双击就松开即发短按（默认退出投屏）。
+    /// 之前短按在 280ms 先触发、长按永远抢不到，所以长按 Siri 实际不可用；现在按住
+    /// 450ms 就出 Siri，点一下仍是退出。依赖松开帧：固件不发松开帧时，点按不会发
+    /// 短按、按住 450ms 会发长按（兜底）。
     private func handleCustomLeftButton(type: Int) {
         if type != 0 { // 按下
             if singleTapPending, keyMap.customDouble != nil {
@@ -185,29 +230,19 @@ final class ZeehoKeyTranslator {
                 cancelSingleTap()
                 cancelLongPress()
                 longPressFired = false
-                shortFired = false
+                customStarHeld = true
+                doubleJustFired = true
                 if let action = keyMap.customDouble { emit(action) }
             } else {
-                // 新的一按：先取消上一按残留的长按计时（否则它会在 450ms 误触发），
-                // 再按超时兜底重新布防。
+                // 新的一按：先取消上一按残留的长按计时，再按住计时重新布防。
                 cancelLongPress()
                 longPressFired = false
-                shortFired = false
-                singleTapPending = true
-                let single = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.singleTapPending = false
-                    if !self.longPressFired, let short = self.keyMap.customShort {
-                        self.shortFired = true
-                        self.emit(short)
-                    }
-                }
-                singleTapWork = single
-                queue.asyncAfter(deadline: .now() + Self.doubleTapWindow, execute: single)
+                customStarHeld = true
+                doubleJustFired = false
                 let long = DispatchWorkItem { [weak self] in
                     guard let self else { return }
-                    // 一次手势只发一个动作：短按已触发时，不再发长按。
-                    guard !self.shortFired else { return }
+                    // 450ms 时还按着才是长按；已松开（松开时已取消本任务）不会走到这里。
+                    guard self.customStarHeld else { return }
                     self.longPressFired = true
                     if let action = self.keyMap.customLong { self.emit(action) }
                 }
@@ -216,14 +251,24 @@ final class ZeehoKeyTranslator {
             }
             return
         }
-        // 松开（type 0）：固件 1.0.1 实测不发；收到时按安卓逻辑处理。
-        if longPressFired { singleTapPending = false; return }
+        // 松开（type 0）。
+        customStarHeld = false
         cancelLongPress()
-        cancelSingleTap()
-        shortFired = false
+        if doubleJustFired {
+            // 双击刚触发，紧接着的松开不要再排一次短按。
+            doubleJustFired = false
+            singleTapPending = false
+            return
+        }
+        if longPressFired {
+            // 长按已触发，松开不再发短按。
+            longPressFired = false
+            singleTapPending = false
+            return
+        }
+        // 450ms 内松开 = 点按。配了双击就等 280ms 看有没有第二按；
+        // 没配双击就松开即发短按。
         guard let short = keyMap.customShort else {
-            // 短按无动作（默认：安卓的 OPEN_APP_MARKET 在 iOS 无对应项）。
-            // 但若配了双击，仍需等窗口来判断是不是双击——无短按动作时直接不等。
             if keyMap.customDouble == nil { return }
             scheduleSingleTapIfNeeded()
             return
