@@ -569,3 +569,51 @@ CarPlay 中按 `*` → 仪表原生主界面 → 往上翻（Up 键）到二维�
   实测时记下日志里探针的每一步（裸连通/断、握手成功/失败）再定。
 - `*` 退出后，本机 CarPlay 会话（sameDevice）留在后台继续跑视频解码，
   是否多耗电、以及仪表原生界面下 iPhone 的 CarPlay 是否有异常表现。
+
+## `*` 改软退出 + SET 直接回来（2026-12-08，未真机验证）
+
+作者 App 查完发现：它根本没有“退出”这个动作——`*` 默认开应用市场、
+BACK 只在 CarPlay 里导航，会话从来不断；会话断了还有自动重连循环。
+加上用户确认：作者 App 扫码绑定后，二维码界面确实变成了
+“按 SET 进入投屏界面”（绑定/未绑定两个状态，仪表自己画的，手机没发过这行字）。
+咱们 fork 原来的 `*` 是全退出（发停投屏 + 关 PXC），仪表掉回未绑定、
+二维码又出来，那个界面按 SET 又不发帧，所以回不去。这次改成软退出：
+
+- `*` 短按 = 软退出：只发 0x20590 `{"control": 0}` 停投屏、停视频，
+  不关 PXC 连接、不断心跳（`TailingConnection.stopMirror()`）。
+  仪表回原生界面看电量里程，但留在绑定状态，“按 SET 进入投屏界面”不消失。
+  接线不变：翻译器 `.exitCasting` → `NativeReceiver.press()` →
+  `onExitCastingRequested` → `ReceiverViewController.stopFromStarKey()`，
+  只是里面改调 `receiver.parkZeehoOutput()`（`ZeehoOutput.park()` →
+  `Session.parkForSoftExit()`），不再调 `stopZeehoOutput()`、不再进空闲监听探针。
+- 恢复：仪表在绑定界面按 SET，发 0x10350 SET（4208）或 0x10490 切前台，
+  都是恢复触发器。`NativeReceiver.handleKeyEvent` 里停放时拦截：
+  SET（4208 按下）直接 `beginCasting()`；0x10490 也 `beginCasting()`，
+  再照常发 CarPlay 主页（作者 App 同款）。
+  `Session.beginCasting()` 恢复时重发 0x20590 `{"control": 1}`
+  （`TailingConnection.restartMirror()`），并强制下一帧为关键帧
+  （仪表重启解码器后需要 IDR 才能出画面）。
+- 0x10490 回执补上：原来 `TailingConnection` 里 0x10490 走了 `continue`，
+  没回 0x10491，跟之前 0x10350 漏回 0x10351 一模一样的问题；
+  改成 `break`，落到底部 `replyControl` 回 0x10491（空载荷）。
+- 兜底：停放时会话万一死了，`Session.start()` 的 catch 里经
+  `onStandbyFailure` 通知界面层，回退到空闲监听探针（等仪表消失重现再重连），
+  用户也可点「重新进入 CarPlay」手动重连。点「重新进入 CarPlay」或全停时，
+  软退出标记（`softParkedAfterStar`）会清掉。
+- 未验证：会话留着但不发视频，仪表会不会过一会儿自己掉回二维码；
+  仪表在绑定界面按 SET 到底发 0x10350、0x10490 还是两个都发；
+  恢复后视频通道（仪表可能已关）会不会重连。
+
+### 测试步骤（朋友真机）
+
+1. CarPlay 中按 `*`：确认仪表回到原生主界面，能看电量、里程；
+   重点看主界面还是不是“按 SET 进入投屏界面”（不是二维码），
+   手机 App 状态栏显示“已退出投屏（按 *）”，首页按钮变成“重新进入 CarPlay”。
+2. 在仪表上按 SET：确认直接回到 CarPlay，不用摸手机；
+   日志里应有 `[* 退出] 仪表按 SET（切回前台），重新开始投屏` 或
+   `[* 退出] 仪表按了 SET，重新开始投屏`，以及
+   `极核已发送重新开始投屏通知`；画面应立刻回来（关键帧）。
+3. 再按一次 `*` 退出，这次点手机上的「重新进入 CarPlay」，确认手动重连也行。
+4. `*` 退出后等久一点（1 分钟以上）再按 SET：确认会话还留着、SET 还能回来；
+   如果回不来，把日志发回来，看是会话死了（应有“停放时仪表连接已断开”）
+   还是仪表掉回了二维码。

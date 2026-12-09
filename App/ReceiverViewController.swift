@@ -116,6 +116,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 探仪表 10930，等它消失重现（仪表上按 SET）再重连。
     private var exitedIdle = false
     private var exitedIdleTask: Task<Void, Never>?
+    /// `*` 软退出后正停放等 SET（会话保持）：停放时会话死了走空闲监听探针回退，
+    /// 其它待命失败仍走全停。见 onZeehoStandbyFailure。
+    private var softParkedAfterStar = false
     private var exitedAt: Date?
     /// 空闲监听的探测目标（进入监听时在主线程解析好：上次自动发现的仪表 IP，
     /// 没有就用手动填的仪表 IP，默认 192.168.0.1）。
@@ -448,6 +451,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onZeehoStandbyFailure = { [weak self] message in
             guard let self, self.running else { return }
             self.log(message)
+            if self.softParkedAfterStar {
+                // `*` 软退出停放时会话死了：回退到空闲监听探针，等仪表消失重现再重连，
+                // 而不是全停；用户也可点「重新进入 CarPlay」手动重连。
+                self.softParkedAfterStar = false
+                self.enterExitedIdleListening()
+                self.statusLabel.text = message
+                return
+            }
             self.stop()
             self.statusLabel.text = message
         }
@@ -1066,22 +1077,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 蓝牙唤醒管理器在界面层之外的日志出口（AppDelegate 接上）。
     func logExternal(_ message: String) { log(message) }
 
-    /// `*` 短按：退出投屏（大退），回仪表原生界面，但不把接收完全停掉——
-    /// 进“空闲监听”：本机 CarPlay 会话（sameDevice + 监听器）留着，只停仪表输出；
-    /// 仪表上按 SET 重新进入时由退出监听探到并重连。
+    /// `*` 短按：退出投屏（软退），回仪表原生界面，但会话保持——
+    /// 只停仪表输出（发 0x20590 停止投屏通知、停视频），不关 PXC 连接，
+    /// 本机 CarPlay 会话（sameDevice + 监听器）也留着；仪表留在绑定状态，
+    /// 在仪表上按 SET（0x10350 / 0x10490 切前台）可直接恢复投屏，不用摸手机。
     /// 抑制（zeehoUserExitedCasting）只拦 App 自己主动发起的重连，
-    /// 仪表 SET 发起的重连不受影响。
+    /// 仪表 SET 发起的恢复不受影响。
+    /// 注意：这里不再进空闲监听探针（会话没断，10930 一直在线，探针不会触发）；
+    /// 停放时会话万一死了，走 onZeehoStandbyFailure 回退到空闲监听。
     func stopFromStarKey() {
         guard running, !exitedIdle else { return }
         // 1. 置抑制：蓝牙唤醒 / 其他自动启动不再自己连回来。
         ZeehoBLEWake.setUserExited()
-        // 2. 只停仪表输出（发 0x20590 停止投屏通知、关 PXC），不断本机 CarPlay。
-        receiver.stopZeehoOutput()
-        // 3. 进空闲监听：探仪表 10930，等它消失重现（用户按 SET）再重连。
-        enterExitedIdleListening()
-        log(CWL("已按 * 退出投屏：仪表回到原生界面；在本机上按 SET 可重新进入 CarPlay"))
-        statusLabel.text = CWL("已退出投屏（按 *）：仪表回到原生界面，在仪表上按 SET 可重新进入")
-        updateZeehoStatus(CWL("已退出投屏（按 *）：仪表回到原生界面，在仪表上按 SET 可重新进入；点「重新进入 CarPlay」也可手动重连"))
+        // 2. 软退出：只停仪表输出，会话保持。
+        softParkedAfterStar = true
+        receiver.parkZeehoOutput()
+        log(CWL("已按 * 退出投屏：仪表回到原生界面；仪表上按 SET 可直接重新进入 CarPlay"))
+        statusLabel.text = CWL("已退出投屏（按 *）：仪表回到原生界面，仪表上按 SET 可直接重新进入")
+        updateZeehoStatus(CWL("已退出投屏（按 *）：仪表回到原生界面，仪表上按 SET 可直接重新进入；点「重新进入 CarPlay」也可手动重连"))
         startButton.setTitle(CWL("重新进入 CarPlay"), for: .normal)
         startButton.configuration?.image = UIImage(systemName: "play.fill")
     }
@@ -1345,6 +1358,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 成功启动即清抑制、结束空闲监听（见方法说明）。
         ZeehoBLEWake.clearUserExited()
         exitExitedIdleListening()
+        softParkedAfterStar = false
         antBMS.recordingVehicleName = "极核 AE5i"
         antBMS.setReceiving(true)
         startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
@@ -1432,9 +1446,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !keepVehicleNavigation {
             antBMS.setReceiving(false)
         }
-        // 全停：`*` 退出后的空闲监听也结束（探针停掉），蓝牙唤醒的等 Wi-Fi 任务也取消，
+        // 全停：`*` 退出后的软退出停放 / 空闲监听也结束（探针停掉），蓝牙唤醒的等 Wi-Fi 任务也取消，
         // 否则等 Wi-Fi 一到又会把刚停掉的会话重新拉起来。
         exitExitedIdleListening()
+        softParkedAfterStar = false
         bleWakeWaitTask?.cancel()
         bleWakeWaitTask = nil
         localStartupID = nil

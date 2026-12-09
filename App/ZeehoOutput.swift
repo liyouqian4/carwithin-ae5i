@@ -68,6 +68,13 @@ final class ZeehoOutput {
     /// 待命模式：用户点“直接开始投屏”时调用，进入视频发送。
     func beginCasting() { session?.beginCasting() }
 
+    /// `*` 软退出：只停仪表输出（发停止投屏通知、停视频），不动本机 CarPlay 会话，
+    /// 也不关 PXC 连接；仪表留在绑定状态，按 SET 可直接恢复。
+    func park() { session?.parkForSoftExit() }
+
+    /// `*` 软退出：是否正停放等 SET，供按键入口拦截 SET / 切前台用。
+    var isSoftParked: Bool { session?.isSoftParked ?? false }
+
     func stop() {
         guard let previous = session else { return }
         session = nil
@@ -132,6 +139,13 @@ final class ZeehoOutput {
         /// parked = 当前正等 SET。
         private var standbyReleased = false
         private var standbyParked = false
+        /// `*` 软退出停放（lock 保护）：会话留着、只停视频，等 SET / 切前台再恢复。
+        /// 与开局待命（standbyMode）不同：这是中途停放，不依赖待命开关。
+        private var softParked = false
+        /// 软退出时发过 0x20590 control 0，恢复时必须重发 control 1。
+        private var mirrorStopped = false
+        /// 恢复投屏后下一帧强制关键帧（lock 保护）：仪表重启解码器后需要 IDR 才能出画面。
+        private var forceKeyframeOnce = false
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
              frameRate: ZeehoFrameRate,
@@ -182,9 +196,45 @@ final class ZeehoOutput {
             lock.withLock { standbyMode && standbyParked && !cancelled }
         }
 
+        /// `*` 软退出：是否正停放等 SET（按键入口用它判断要不要拦截 SET / 切前台）。
+        var isSoftParked: Bool {
+            lock.withLock { softParked && !cancelled }
+        }
+
+        /// `*` 软退出：发停止投屏通知、停视频，会话与心跳保持，仪表留在绑定状态。
+        /// 由 NativeReceiver 的软退出路径调用；失败只记日志，不抛错。
+        func parkForSoftExit() {
+            let shouldPark = lock.withLock { () -> Bool in
+                guard !cancelled else { return false }
+                softParked = true
+                mirrorStopped = true
+                return true
+            }
+            guard shouldPark else { return }
+            connection.stopMirror()
+            onLog(CWL("[* 退出] 已停投屏，会话保持，仪表按 SET 可直接重新进入"))
+        }
+
         /// 待命模式：收到 SET 或用户点“直接开始投屏”时调用，进入视频发送。
+        /// 软退出后恢复时，还要重发 0x20590 control 1（恢复前发过 control 0），
+        /// 并强制下一帧为关键帧（仪表重启解码器后需要 IDR 才能出画面）。
+        /// 开局待命流程里 mirrorStopped 为 false，不会多发 control 1。
         func beginCasting() {
-            lock.withLock { standbyReleased = true }
+            let needsMirrorRestart = lock.withLock { () -> Bool in
+                standbyReleased = true
+                let restart = mirrorStopped
+                softParked = false
+                mirrorStopped = false
+                if restart { forceKeyframeOnce = true }
+                return restart
+            }
+            guard needsMirrorRestart else { return }
+            do {
+                try connection.restartMirror()
+            } catch {
+                onLog(CWL("重新开始投屏失败：{1}", [String(describing: error.localizedDescription)]))
+            }
+            requestKeyframe()
         }
 
         func start() {
@@ -233,6 +283,12 @@ final class ZeehoOutput {
                         var nextFrame = ProcessInfo.processInfo.systemUptime
                         while active {
                             try connection.checkHealth()
+                            // `*` 软退出停放：不发视频、不等拉帧（仪表已停拉，5 秒会超时），
+                            // 只保活；beginCasting() 放行后继续。
+                            if lock.withLock({ softParked }) {
+                                Thread.sleep(forTimeInterval: 0.1)
+                                continue
+                            }
                             let ready = queue.sync { latest != nil }
                             if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
                             let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
@@ -240,9 +296,15 @@ final class ZeehoOutput {
                             try connection.waitForH264Request()
                             nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(frameRate.rawValue)
                             guard active else { break }
+                            // 软退出恢复后第一帧强制关键帧（beginCasting 里置位）。
+                            let forceKeyframeOnceNow = lock.withLock {
+                                let forced = forceKeyframeOnce
+                                forceKeyframeOnce = false
+                                return forced
+                            }
                             let result = queue.sync { () -> H264EncodedFrame? in
                                 guard active, let image = latest else { return nil }
-                                return encode(image, size: size, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
+                                return encode(image, size: size, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first || forceKeyframeOnceNow)
                             }
                             guard let result else {
                                 // Preserve the pending pull request until an encodable frame is available.
@@ -266,9 +328,15 @@ final class ZeehoOutput {
                         }
                     }
                 } catch {
+                    // `*` 软退出停放时会话死了：通知界面层回退到空闲监听探针
+                    //（等仪表消失重现再重连），而不是静默收尾；其它情况只记日志（行为不变）。
+                    let diedWhileParked = lock.withLock { softParked }
                     if active {
                         onLog(CWL("极核输出失败：{1}", [String(describing: error.localizedDescription)]))
                         report(CWL("极核连接失败：{1}", [String(describing: error.localizedDescription)]))
+                    }
+                    if diedWhileParked {
+                        onStandbyFailure?(CWL("[* 退出] 停放时仪表连接已断开，回到空闲监听"))
                     }
                 }
                 connection.close()

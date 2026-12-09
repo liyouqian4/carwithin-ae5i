@@ -384,9 +384,11 @@ final class TailingConnection: @unchecked Sendable {
                 break
             case 0x10490 where isZeeho:
                 // SwitchFront：仪表要求切回 CarPlay 前台。
+                // 这里不再 continue，落到底部的 replyControl 回 0x10491 收件确认（空载荷），
+                // 与 0x10350 回 0x10351 同理；仪表等收件确认才继续下一步。
                 logInput(String(format: "会话控制 0x%08x", request.command), request.payload)
                 onKeyEvent?(.switchFront)
-                continue
+                break
             default:
                 // 车上按键可能从这条通道下来。先记录原始帧，不认识的命令只记日志、不中断会话，
                 // 方便确认真实字段格式（诊断用，不改变既有行为）。
@@ -425,6 +427,31 @@ final class TailingConnection: @unchecked Sendable {
         reverseControl = socket
         log(CWL("极核已发送开始投屏通知"))
         condition.broadcast()
+    }
+
+    /// `*` 软退出：发 0x20590 {"control": 0} 让仪表回原生界面，但不关连接、不断心跳。
+    /// 只在会话还活着时调用；发失败只记日志，不抛错（调用方不按连接失败处理）。
+    func stopMirror() {
+        condition.lock()
+        let reverse = (failure == nil) ? reverseControl : nil
+        condition.unlock()
+        guard let reverse else { return }
+        do {
+            try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
+            log(CWL("极核已发送停止投屏通知（软退出，会话保持）"))
+        } catch {
+            log(CWL("极核停止通知发送失败：{1}", [String(describing: error.localizedDescription)]))
+        }
+    }
+
+    /// 软退出后恢复：重发 0x20590 {"control": 1}，让仪表重新开始拉帧。
+    /// 会话已关、失败或从未开始投屏时抛错，由调用方按连接失败处理。
+    func restartMirror() throws {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let reverse = reverseControl, !closed, failure == nil else { throw TailingError.closed }
+        try sendMirrorControl(reverse, start: true, identifier: 6, timeout: 0.25)
+        log(CWL("极核已发送重新开始投屏通知"))
     }
 
     private func sendMirrorControl(_ socket: TailingSocket, start: Bool, identifier: UInt32,

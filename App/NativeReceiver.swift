@@ -204,12 +204,25 @@ final class NativeReceiver {
     }
     /// 车把按键入口：待命模式下，SET（0x10350 code 4208 按下）是“开始投屏”的触发器，
     /// 被待命消费掉，不再转发成 CarPlay 的 SELECT；投屏开始后，后续 SET 恢复原有行为。
+    /// `*` 软退出停放时同理：仪表在绑定界面按 SET（0x10350 4208 或 0x10490 切前台）
+    /// 都是“重新进入”的触发器，先恢复投屏；切前台还会照常发 CarPlay 主页（作者 App 同款）。
     private func handleKeyEvent(_ event: ZeehoKeyEvent) {
         if zeeho.isStandbyWaiting,
            case .pxcButton(let code, let type) = event, code == 4208, type != 0 {
             log(CWL("待命模式：仪表按了 SET，开始投屏"))
             zeeho.beginCasting()
             return
+        }
+        if zeeho.isSoftParked,
+           case .pxcButton(let code, let type) = event, code == 4208, type != 0 {
+            log(CWL("[* 退出] 仪表按了 SET，重新开始投屏"))
+            zeeho.beginCasting()
+            return
+        }
+        if zeeho.isSoftParked, case .switchFront = event {
+            log(CWL("[* 退出] 仪表按 SET（切回前台），重新开始投屏"))
+            zeeho.beginCasting()
+            // 不 return：继续走翻译器发 CarPlay 主页（作者 App 同款行为）。
         }
         keyTranslator.handle(event)
     }
@@ -218,10 +231,16 @@ final class NativeReceiver {
     func beginCasting() { zeeho.beginCasting() }
 
     /// 只停仪表输出（PXC 会话）：发停止投屏通知、关 PXC，
-    /// 不动本机 CarPlay 会话（NWListener + AirPlay 会话 + sameDevice 都留着），
-    /// 这样 `*` 退出后 App 回到空闲监听，仪表按 SET 还能重新进入。
+    /// 不动本机 CarPlay 会话（NWListener + AirPlay 会话 + sameDevice 都留着）。
     /// 和 `stop()`（全停）不同：这里不碰 listener / sessions / generation。
+    /// 注意：`*` 退出已改走软退出（parkZeehoOutput），这里是硬停输出，备用。
     func stopZeehoOutput() { queue.async { [weak self] in self?.zeeho.stop() } }
+
+    /// `*` 软退出：只停仪表输出（发停止投屏通知、停视频），会话保持；
+    /// 不动本机 CarPlay 会话（NWListener + AirPlay 会话 + sameDevice 都留着），
+    /// 仪表留在绑定状态，按 SET（0x10350 / 0x10490 切前台）可直接恢复投屏。
+    /// 和 `stopZeehoOutput()`（硬停输出、关 PXC）不同：这里不关连接。
+    func parkZeehoOutput() { queue.async { [weak self] in self?.zeeho.park() } }
 
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
