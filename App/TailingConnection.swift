@@ -53,16 +53,25 @@ final class TailingConnection: @unchecked Sendable {
     private var sentH264Prefix = false
     private var mediaStarted = false
     private var mediaSize: InstrumentFrameSize?
+    /// 待命模式：握手时先不发 0x20590 control 1（开始投屏通知），只连上、等 SET 再发。
+    /// 这样仪表停在“已连接、未投屏”状态，显示 SET 确认屏，不会因 10 秒无视频掐会话。
+    /// 原作者 App 在 SET 确认屏上能连几分钟不掉，就是这个状态（2026-12-09 用户照片确认）。
+    private let deferMirrorStart: Bool
+    /// 是否已发过 0x20590 control 1。`stopMirror` 只在发过时才发 control 0；
+    /// 待命 defer 时还没发过，`stopMirror` 直接返回，不发无意义的 control 0。
+    private var mirrorControlSent = false
     private var isZeeho: Bool { profile.isZeeho }
     private var dashboard: String { profile.isZeeho ? CWL("极核") : CWL("台铃") }
 
     init(localIP: String, targetIP: String, profile: TailingDisplayProfile, phone: TailingPhoneInfo,
          ports: TailingPorts = .ios, identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
+         deferMirrorStart: Bool = false,
          log: @escaping (String) -> Void) {
         self.localIP = localIP; self.targetIP = targetIP; self.profile = profile; self.phone = phone
         self.ports = ports; self.identityProvider = identityProvider; self.log = log
         self.onKeyEvent = onKeyEvent
+        self.deferMirrorStart = deferMirrorStart
     }
 
     @discardableResult
@@ -403,7 +412,23 @@ final class TailingConnection: @unchecked Sendable {
                 try sendControl(socket, command: 0x20030, identifier: 3, object: phone.display(mode: 1))
                 try socket.write(TailingProtocol.control(0x20050, identifier: 4))
                 try sendControl(socket, command: 0x205a0, identifier: 5, object: ["isMaskVisible": false])
-                if isZeeho { try startZeehoMirror(socket) }
+                if isZeeho {
+                    if deferMirrorStart {
+                        // 待命模式：先连上、不发 control 1，等 SET 再发。
+                        // 只设 reverseControl 并唤醒 start()，仪表停在“已连接、未投屏”，
+                        // 显示 SET 确认屏，不会因 10 秒无视频掐会话。
+                        condition.lock()
+                        defer { condition.unlock() }
+                        try checkLocked()
+                        if reverseControl == nil {
+                            reverseControl = socket
+                            log(CWL("极核待命：已连接仪表，等 SET 再发开始投屏通知"))
+                            condition.broadcast()
+                        }
+                    } else {
+                        try startZeehoMirror(socket)
+                    }
+                }
                 startHeartbeat(socket)
             }
         }
@@ -425,15 +450,17 @@ final class TailingConnection: @unchecked Sendable {
         guard reverseControl == nil else { return }
         try sendMirrorControl(socket, start: true, identifier: 6, timeout: 0.25)
         reverseControl = socket
+        mirrorControlSent = true
         log(CWL("极核已发送开始投屏通知"))
         condition.broadcast()
     }
 
     /// `*` 软退出：发 0x20590 {"control": 0} 让仪表回原生界面，但不关连接、不断心跳。
-    /// 只在会话还活着时调用；发失败只记日志，不抛错（调用方不按连接失败处理）。
+    /// 只在会话还活着、且发过 control 1 时调用；待命 defer 时还没发过 control 1，
+    /// 直接返回，不发无意义的 control 0。发失败只记日志，不抛错（调用方不按连接失败处理）。
     func stopMirror() {
         condition.lock()
-        let reverse = (failure == nil) ? reverseControl : nil
+        let reverse = (failure == nil && mirrorControlSent) ? reverseControl : nil
         condition.unlock()
         guard let reverse else { return }
         do {
@@ -451,6 +478,7 @@ final class TailingConnection: @unchecked Sendable {
         defer { condition.unlock() }
         guard let reverse = reverseControl, !closed, failure == nil else { throw TailingError.closed }
         try sendMirrorControl(reverse, start: true, identifier: 6, timeout: 0.25)
+        mirrorControlSent = true
         log(CWL("极核已发送重新开始投屏通知"))
     }
 

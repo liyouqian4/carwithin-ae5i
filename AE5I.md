@@ -431,8 +431,13 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 ### 待确认（需真机验证）
 
 - 不发视频帧时，仪表是否一直保持已连接状态并显示 SET 入口——这是待命模式的
-  核心假设；如果仪表在无视频帧时很快断开或回二维码界面，待命模式需要改成
-  推迟发“开始投屏通知”（0x20590）而不是只停视频发送。
+  核心假设。已验证：不行。2026-12-09 04:55 实测（日志 2f59a4ad）：待命握手发了
+  control 1 却不推视频，仪表 10 秒后关会话；原作者 App 在 SET 界面能连几分钟
+  不掉（用户照片确认），因为它在 SET 界面根本没发 control 1。已改（2026-12-09，
+  待真机验证）：待命模式握手时先不发 control 1（TailingConnection.deferMirrorStart），
+  只连上、等 SET 再发（ZeehoOutput.beginCasting 里补发）；`stopMirror` 在没发过
+  control 1 时直接返回，不发无意义的 control 0。改完待命会话应能像原作者版一样
+  在 SET 界面连几分钟不掉，按 SET 再发 control 1 开始投屏。
 - 轻松签重签是否真的把 Hotspot Configuration 权限带进包里（卖家只说
   “打开的”，是否重新生成配置文件并重签尚未确认）。
 - SET 键帧在待命态是否一定到达（之前只在投屏中收到过 0x10350 帧）。

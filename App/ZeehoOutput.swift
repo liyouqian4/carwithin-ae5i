@@ -147,6 +147,8 @@ final class ZeehoOutput {
         private var softParked = false
         /// 软退出时发过 0x20590 control 0，恢复时必须重发 control 1。
         private var mirrorStopped = false
+        /// 开局待命时握手没发 control 1（defer），等 SET 时补发。`beginCasting` 里清掉。
+        private var mirrorDeferred = false
         /// 恢复投屏后下一帧强制关键帧（lock 保护）：仪表重启解码器后需要 IDR 才能出画面。
         private var forceKeyframeOnce = false
 
@@ -166,12 +168,13 @@ final class ZeehoOutput {
             self.profileLevel = profileLevel
             self.encodeProfileName = encodeProfileName
             self.standbyMode = standbyMode
+            self.mirrorDeferred = standbyMode
             self.onStandby = onStandby
             self.onStandbyFailure = onStandbyFailure
             // AE5i 私人版：永远兼容转码，不走直传。
             self.usesRelay = false
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
-                profile: profile, phone: phone, onKeyEvent: onKeyEvent, log: onLog)
+                profile: profile, phone: phone, onKeyEvent: onKeyEvent, deferMirrorStart: standbyMode, log: onLog)
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
@@ -227,19 +230,20 @@ final class ZeehoOutput {
         }
 
         /// 待命模式：收到 SET 或用户点“直接开始投屏”时调用，进入视频发送。
-        /// 软退出后恢复时，还要重发 0x20590 control 1（恢复前发过 control 0），
-        /// 并强制下一帧为关键帧（仪表重启解码器后需要 IDR 才能出画面）。
-        /// 开局待命流程里 mirrorStopped 为 false，不会多发 control 1。
+        /// 两种情况都要发 0x20590 control 1：开局待命时握手没发过（defer，等 SET 再发），
+        /// `*` 软退出后发过 control 0、要重发 control 1。发完强制下一帧为关键帧
+        /// （仪表重启解码器后需要 IDR 才能出画面）。
         func beginCasting() {
-            let needsMirrorRestart = lock.withLock { () -> Bool in
+            let needsMirrorStart = lock.withLock { () -> Bool in
                 standbyReleased = true
-                let restart = mirrorStopped
+                let restart = mirrorStopped || mirrorDeferred
                 softParked = false
                 mirrorStopped = false
+                mirrorDeferred = false
                 if restart { forceKeyframeOnce = true }
                 return restart
             }
-            guard needsMirrorRestart else { return }
+            guard needsMirrorStart else { return }
             do {
                 try connection.restartMirror()
             } catch {
