@@ -1045,6 +1045,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
+    /// 车机 Wi-Fi 丢失自停（省电）：运行中每 30 秒查一次，连续 5 分钟没连上车机 Wi-Fi
+    ///（既不在绑定 SSID 上，也不在 192.168.0.x 子网），说明没在骑车了，自动全停接收。
+    /// 骑行中 Wi-Fi 一直在，不会误触发；`stop()` 里停掉本任务。
+    /// 实测依据（日志 3b83b654）：05:00 `*` 退出后 App 在后台活了 10 多个小时，
+    /// 静音保活还自己反复恢复（15:15、15:20 两次），只等探针——必须有断电自停。
+    private var wifiWatchdogTask: Task<Void, Never>?
+    /// 连续没连上车机 Wi-Fi 超过这个秒数就自动停止接收（5 分钟）。
+    private let wifiAbsentTimeoutSeconds: TimeInterval = 300
+
+    private func startWiFiWatchdog() {
+        stopWiFiWatchdog()
+        wifiWatchdogTask = Task { [weak self] in
+            var absentSince: Date?
+            while let self, !Task.isCancelled, self.running {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, self.running else { return }
+                if await self.isOnBikeWiFi() {
+                    absentSince = nil
+                    continue
+                }
+                let now = Date()
+                if let since = absentSince, now.timeIntervalSince(since) >= self.wifiAbsentTimeoutSeconds {
+                    self.log(CWL("[省电] 已 5 分钟没连上车机 Wi-Fi，自动停止接收"))
+                    DispatchQueue.main.async { [weak self] in self?.stop() }
+                    return
+                }
+                if absentSince == nil { absentSince = now }
+            }
+        }
+    }
+
+    private func stopWiFiWatchdog() {
+        wifiWatchdogTask?.cancel()
+        wifiWatchdogTask = nil
+    }
+
+    /// 是否正连着车机 Wi-Fi。能读到 SSID 且绑过时只信 SSID；
+    /// 读不到 SSID（没给定位权限）或没绑过时，退到子网判断——车机永远是 192.168.0.x。
+    private func isOnBikeWiFi() async -> Bool {
+        if let ssid = await currentWiFiSSID(),
+           let bound = ZeehoBindingStore.boundSSID, !bound.isEmpty {
+            return ssid == bound
+        }
+        return localCarPlayAddress?.hasPrefix("192.168.0.") ?? false
+    }
+
     /// 当前 Wi-Fi 名（NEHotspotNetwork）。读不到时返回 nil（没连 Wi-Fi 或没给定位权限）。
     private func currentWiFiSSID() async -> String? {
         await withCheckedContinuation { continuation in
@@ -1359,6 +1405,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ZeehoBLEWake.clearUserExited()
         exitExitedIdleListening()
         softParkedAfterStar = false
+        // 启动车机 Wi-Fi 丢失自停：连续 5 分钟没连上车机 Wi-Fi 就自动全停（省电）。
+        startWiFiWatchdog()
         antBMS.recordingVehicleName = "极核 AE5i"
         antBMS.setReceiving(true)
         startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
@@ -1449,6 +1497,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 全停：`*` 退出后的软退出停放 / 空闲监听也结束（探针停掉），蓝牙唤醒的等 Wi-Fi 任务也取消，
         // 否则等 Wi-Fi 一到又会把刚停掉的会话重新拉起来。
         exitExitedIdleListening()
+        stopWiFiWatchdog()
         softParkedAfterStar = false
         bleWakeWaitTask?.cancel()
         bleWakeWaitTask = nil
