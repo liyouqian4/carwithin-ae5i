@@ -268,9 +268,22 @@ final class ZeehoOutput {
                         lock.withLock { standbyParked = true }
                         var released = false
                         var disconnected: Error?
+                        // 诊断版（构建 38）：待命时轮询视频通道是否出现待读数据，
+                        // 只记日志、不消费、不触发投屏。仪表按 SET 后若来拉帧（0x72），
+                        // 这里会先看到“视频通道有待读数据”，再看会话是活是死。
+                        // 同时控制/媒体通道的每条来信也在 TailingConnection 里逐条记日志。
+                        var videoDataSeen = false
                         while active && !released {
                             if lock.withLock({ standbyReleased }) { released = true; break }
                             do { try connection.checkHealth() } catch { disconnected = error; break }
+                            if connection.videoChannelHasData() {
+                                if !videoDataSeen {
+                                    videoDataSeen = true
+                                    onLog(CWL("[诊断] 视频通道出现待读数据（仪表可能已开始拉帧）"))
+                                }
+                            } else {
+                                videoDataSeen = false
+                            }
                             Thread.sleep(forTimeInterval: 0.1)
                         }
                         lock.withLock { standbyParked = false }

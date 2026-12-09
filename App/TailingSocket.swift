@@ -149,6 +149,19 @@ final class TailingSocket: @unchecked Sendable {
         }
     }
 
+    /// 诊断用：不消费地检查是否有可读数据（poll POLLIN 一次）。
+    /// 超时、关闭或出错都返回 false，不抛错。只供待命诊断轮询视频通道用，
+    /// 绝不在这里读走数据——读走会打乱视频拉帧的顺序。
+    func readable(timeout: TimeInterval) -> Bool {
+        let fd: Int32
+        do { fd = try duplicate() } catch { return false }
+        defer { release(fd) }
+        var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let ms = Int32(max(0, min(1000, timeout * 1_000)))
+        let result = Darwin.poll(&item, 1, ms)
+        return result > 0 && item.revents & Int16(POLLIN) != 0
+    }
+
     func close() {
         lock.lock()
         let fd = descriptor

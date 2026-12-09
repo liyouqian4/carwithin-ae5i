@@ -432,15 +432,19 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 
 - 不发视频帧时，仪表是否一直保持已连接状态并显示 SET 入口——这是待命模式的
   核心假设。已验证：不行。2026-12-09 04:55 实测（日志 2f59a4ad）：待命握手发了
-  control 1 却不推视频，仪表 10 秒后关会话；原作者 App 在 SET 界面能连几分钟
-  不掉（用户照片确认），因为它在 SET 界面根本没发 control 1。已改（2026-12-09，
-  待真机验证）：待命模式握手时先不发 control 1（TailingConnection.deferMirrorStart），
-  只连上、等 SET 再发（ZeehoOutput.beginCasting 里补发）；`stopMirror` 在没发过
-  control 1 时直接返回，不发无意义的 control 0。改完待命会话应能像原作者版一样
-  在 SET 界面连几分钟不掉，按 SET 再发 control 1 开始投屏。
+  control 1 却不推视频，仪表 10 秒后关会话。原先推测“原作者版不掉是因为没发
+  control 1”，2026-12-09 05:20 实测（日志 3c04b213，构建 37）已推翻：待命握手
+  不发 control 1（TailingConnection.deferMirrorStart），待命会话还是约 11 秒被
+  仪表关闭。超时与 control 1 无关。
+- SET 键帧在待命态是否一定到达——已验证：不到。主界面上的 SET 是仪表本地处理
+  的（DashTheme01::clickEnter，[0x748]==2 时直接启动投屏活动），根本不会发
+  0x10350 4208 按键帧给手机；只有投屏进行中按键才经 ECSDK 透传。朋友 2026-12-09
+  05:23 确认待命时“什么键都按了，但没有效果”。待命等 SET 按键帧的设计是错的，
+  必须改成监听仪表按 SET 后发来的投屏请求信号。诊断版（构建 38，2026-12-09）：
+  控制/媒体通道逐条记日志，待命循环轮询视频通道待读数据（只看不消费），先把
+  按 SET 那一刻线上的信号记下来，再定触发方式。
 - 轻松签重签是否真的把 Hotspot Configuration 权限带进包里（卖家只说
   “打开的”，是否重新生成配置文件并重签尚未确认）。
-- SET 键帧在待命态是否一定到达（之前只在投屏中收到过 0x10350 帧）。
 - 扫码后系统是否弹“加入 Wi-Fi”确认框（iOS 版本行为），以及已在车机 Wi-Fi
   上时重复扫码是否直接成功。
 

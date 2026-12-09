@@ -54,8 +54,10 @@ final class TailingConnection: @unchecked Sendable {
     private var mediaStarted = false
     private var mediaSize: InstrumentFrameSize?
     /// 待命模式：握手时先不发 0x20590 control 1（开始投屏通知），只连上、等 SET 再发。
-    /// 这样仪表停在“已连接、未投屏”状态，显示 SET 确认屏，不会因 10 秒无视频掐会话。
-    /// 原作者 App 在 SET 确认屏上能连几分钟不掉，就是这个状态（2026-12-09 用户照片确认）。
+    /// 构建 37 实测（日志 3c04b213）已证实：不发 control 1 也一样约 11 秒被仪表掐会话，
+    /// 超时与 control 1 无关。待命的真正问题是触发信号错了——主界面 SET 是仪表本地
+    /// 处理（clickEnter 直接启动投屏活动），根本不会发 0x10350 按键帧给手机；
+    /// 诊断版（构建 38）先把按 SET 时线上的信号记下来，再定触发方式。
     private let deferMirrorStart: Bool
     /// 是否已发过 0x20590 control 1。`stopMirror` 只在发过时才发 control 0；
     /// 待命 defer 时还没发过，`stopMirror` 直接返回，不发无意义的 control 0。
@@ -154,6 +156,16 @@ final class TailingConnection: @unchecked Sendable {
 
     func waitForH264Request() throws {
         _ = try readFrameRequest()
+    }
+
+    /// 诊断用：视频通道是否有待读数据（不消费）。供待命循环判断仪表是否在拉帧，
+    /// 只记日志用。视频 socket 未建立时返回 false，不抛错。
+    func videoChannelHasData() -> Bool {
+        condition.lock()
+        let socket = video
+        condition.unlock()
+        guard let socket else { return false }
+        return socket.readable(timeout: 0)
     }
 
     // 视频请求与发送由同一个会话任务顺序执行。
@@ -322,6 +334,11 @@ final class TailingConnection: @unchecked Sendable {
                 return try socket.readExactly(count, waitForFirstByte: readingHeader)
             }
             var payload = Data()
+            // 诊断版（构建 38）：逐条记下控制通道的每条来信（跳过心跳回声 0x70000001，
+            // 它每 2 秒一次、与诊断无关）。按 SET 那一刻线上传来什么，全凭这行判断。
+            if request.command != 0x70000001 {
+                log(String(format: "[诊断] 控制通道 0x%08x %d 字节", request.command, request.payload.count))
+            }
             switch request.command {
             case 0x10000, 0x20000, 0x10740, 0x10040, 0x70000000:
                 break
@@ -518,6 +535,9 @@ final class TailingConnection: @unchecked Sendable {
                 return try socket.readExactly(count, waitForFirstByte: readingHeader)
             }
             var payload = Data()
+            // 诊断版（构建 38）：逐条记下媒体通道的每条来信。0x70 重复出现、
+            // 或按 SET 后出现新命令，是判断 SET 信号的关键。
+            log(String(format: "[诊断] 媒体通道 0x%04x token \(request.token) %d 字节", request.command, request.payload.count))
             let response: UInt16
             switch request.command {
             case 0x10:
