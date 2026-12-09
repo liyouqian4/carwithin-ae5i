@@ -119,6 +119,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// `*` 软退出后正停放等 SET（会话保持）：停放时会话死了走空闲监听探针回退，
     /// 其它待命失败仍走全停。见 onZeehoStandbyFailure。
     private var softParkedAfterStar = false
+    /// `*` 退出后待命重连的尝试次数：仪表刚收 control 0 就重连，偶尔会被拒，
+    /// 最多试 3 次，之后回退到空闲监听探针；待命会话一旦等上 SET 就清零。
+    private var starStandbyReconnectAttempts = 0
     private var exitedAt: Date?
     /// 空闲监听的探测目标（进入监听时在主线程解析好：上次自动发现的仪表 IP，
     /// 没有就用手动填的仪表 IP，默认 192.168.0.1）。
@@ -446,14 +449,35 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         receiver.onExitCastingRequested = { [weak self] in self?.stopFromStarKey() }
         receiver.onZeehoStandby = { [weak self] waiting in
-            self?.setStandbyUI(waiting)
+            guard let self else { return }
+            if waiting {
+                // 待命会话已连上、在等 SET：重连计数清零。
+                self.starStandbyReconnectAttempts = 0
+            } else {
+                // 开始投屏了：`*` 停放状态结束。
+                self.softParkedAfterStar = false
+            }
+            self.setStandbyUI(waiting)
         }
         receiver.onZeehoStandbyFailure = { [weak self] message in
             guard let self, self.running else { return }
             self.log(message)
             if self.softParkedAfterStar {
-                // `*` 软退出停放时会话死了：回退到空闲监听探针，等仪表消失重现再重连，
-                // 而不是全停；用户也可点「重新进入 CarPlay」手动重连。
+                // `*` 退出后会话死了：仪表把 0x20590 control 0 当成整个会话结束
+                //（日志 6aee447d 19:55:46：同一秒 TCP10711 关闭，之后零按键帧）。
+                // 但 SET 重进是通的（原作者版实测：原生主界面按 SET 两次进 CarPlay，
+                // 原生界面翻页也有按键帧——会话活着时仪表什么键都往手机上送）。
+                // 所以不再等探针“消失重现”（仪表根本没消失，永远等不到），
+                // 立刻以后台待命方式重连：会话连着、不推视频、等 SET；
+                // SET 一到就恢复投屏。重连被拒时最多试 3 次，之后回退探针。
+                if self.starStandbyReconnectAttempts < 3 {
+                    self.starStandbyReconnectAttempts += 1
+                    self.log(CWL("[* 退出] 会话已断开，正在以后台待命方式重连，等仪表按 SET…"))
+                    if self.startReceiver(automatic: true, forceStandby: true) {
+                        self.statusLabel.text = CWL("已退出投屏（按 *）：正在待命重连，等仪表按 SET 重新进入")
+                        return
+                    }
+                }
                 self.softParkedAfterStar = false
                 self.enterExitedIdleListening()
                 self.statusLabel.text = message
@@ -1146,14 +1170,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 蓝牙唤醒管理器在界面层之外的日志出口（AppDelegate 接上）。
     func logExternal(_ message: String) { log(message) }
 
-    /// `*` 短按：退出投屏（软退），回仪表原生界面，但会话保持——
-    /// 只停仪表输出（发 0x20590 停止投屏通知、停视频），不关 PXC 连接，
-    /// 本机 CarPlay 会话（sameDevice + 监听器）也留着；仪表留在绑定状态，
-    /// 在仪表上按 SET（0x10350 / 0x10490 切前台）可直接恢复投屏，不用摸手机。
+    /// `*` 短按：退出投屏（软退），回仪表原生界面。
+    /// 先发 0x20590 停止投屏通知、停视频（park）；仪表收到 control 0 会把整个
+    /// PXC 会话关掉（日志 6aee447d 19:55:46：同一秒 TCP10711 关闭），所以会话
+    /// 其实保不住——会话一死就走 onZeehoStandbyFailure，立刻以后台待命方式重连
+    ///（会话连着、不推视频、等 SET），SET 一到就恢复投屏。原作者版实测 SET
+    /// 重进是通的（原生主界面按 SET 两次进 CarPlay），所以这条路走得通。
     /// 抑制（zeehoUserExitedCasting）只拦 App 自己主动发起的重连，
     /// 仪表 SET 发起的恢复不受影响。
-    /// 注意：这里不再进空闲监听探针（会话没断，10930 一直在线，探针不会触发）；
-    /// 停放时会话万一死了，走 onZeehoStandbyFailure 回退到空闲监听。
+    /// 注意：停放时会话万一死了，不再进空闲监听探针（仪表根本没消失，探针等不到），
+    /// 而是待命重连；重连 3 次都失败才回退探针。
     func stopFromStarKey() {
         guard running, !exitedIdle else { return }
         // 1. 置抑制：蓝牙唤醒 / 其他自动启动不再自己连回来。
@@ -1368,7 +1394,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 任何一次成功启动都会清掉“用户已退出”抑制（启动本身就是一次有意的重新进入），
     /// 并结束 `*` 退出后的空闲监听。
     @discardableResult
-    private func startReceiver(automatic: Bool) -> Bool {
+    /// - forceStandby：`true` 时强制待命模式（不看待命开关），
+    ///   供 `*` 退出后待命重连用：会话连着、不推视频、等仪表按 SET。
+    ///   强制待命重连时不清除 `softParkedAfterStar`（仍在 `*` 停放状态里，
+    ///   待命会话一旦失败还要再试；开始投屏时由 onZeehoStandby(false) 清除）。
+    private func startReceiver(automatic: Bool, forceStandby: Bool = false) -> Bool {
         if !restartingAutomatically { networkRestartCount = 0 }
         clearStartupHint()
         updateCheckTask?.cancel()
@@ -1406,6 +1436,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: false,
             deviceID: ReceiverConfiguration.persistentDeviceID())
         configureDisplay(&config)
+        // `*` 退出后待命重连：不管待命开关，都强制待命（连上、等 SET、不推视频）。
+        if forceStandby { config.zeehoStandbyMode = true }
         do { try config.validate(requiresWiFiCredentials: requiresWiFiCredentials) } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
             statusLabel.text = error.localizedDescription
@@ -1427,7 +1459,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 成功启动即清抑制、结束空闲监听（见方法说明）。
         ZeehoBLEWake.clearUserExited()
         exitExitedIdleListening()
-        softParkedAfterStar = false
+        // 强制待命重连（`*` 退出后）不清除停放标志：仍在等 SET 的状态里，
+        // 待命会话失败时还要再试；开始投屏时由 onZeehoStandby(false) 清除。
+        if !forceStandby { softParkedAfterStar = false }
         // 启动省电自停：连续 5 分钟没连上车机 Wi-Fi，或连续 10 分钟没有投屏，就自动全停。
         startAutoStopWatchdog()
         antBMS.recordingVehicleName = "极核 AE5i"

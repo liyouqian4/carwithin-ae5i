@@ -224,6 +224,14 @@ final class NativeReceiver {
             zeeho.beginCasting()
             // 不 return：继续走翻译器发 CarPlay 主页（作者 App 同款行为）。
         }
+        // 待命等 SET / `*` 停放时，上下键只是在仪表原生界面上翻页：
+        // 记日志，不转发成 CarPlay 上下曲，免得在仪表主界面翻页时后台乱切歌。
+        //（原作者版实测：原生界面翻页也有按键帧，会话活着时仪表什么键都送。）
+        if zeeho.isStandbyWaiting || zeeho.isSoftParked,
+           case .pxcButton(let code, let type) = event, code == 4176 || code == 4177 {
+            if type != 0 { log(CWL("仪表原生界面翻页（等 SET）：忽略上下键，不切歌")) }
+            return
+        }
         keyTranslator.handle(event)
     }
 
