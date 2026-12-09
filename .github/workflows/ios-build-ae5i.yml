@@ -10,6 +10,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp build identity
+        run: |
+          SHA=$(git rev-parse --short HEAD)
+          echo "IPA_NAME=CarWithin-AE5i-unsigned-r${GITHUB_RUN_NUMBER}-${SHA}" >> "$GITHUB_ENV"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :AE5iBuildCommit string $SHA" App/Info.plist
+          echo "构建号：$GITHUB_RUN_NUMBER，提交：$SHA"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" App/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :AE5iBuildCommit" App/Info.plist
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
       - name: Generate project
@@ -36,10 +45,10 @@ jobs:
           ls -l "$APP"/certificate.p7b "$APP"/leaf.cer "$APP"/private.x963
           mkdir -p Payload
           cp -r "$APP" Payload/
-          zip -r CarWithin-AE5i-unsigned.ipa Payload
+          zip -r "${IPA_NAME}.ipa" Payload
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: CarWithin-AE5i-unsigned
-          path: CarWithin-AE5i-unsigned.ipa
+          name: ${{ env.IPA_NAME }}
+          path: ${{ env.IPA_NAME }}.ipa
           retention-days: 7
