@@ -1003,7 +1003,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         present(UINavigationController(rootViewController: scanner), animated: true)
     }
 
-    /// 扫码绑定：加入车机 Wi-Fi（密码只用于当次入网，绝不保存、不记日志），成功后只存 SSID / MAC / 机型。
+    /// 扫码绑定：加入车机 Wi-Fi（密码只用于当次入网，绝不保存、不记日志），
+    /// 验证真的连上后才存 SSID / MAC / 机型。验证失败不存绑定、不报成功（2026-12-09 假成功教训）。
     private func joinScannedWiFi(_ binding: ZeehoQRBinding) {
         // 只记 Wi-Fi 名，不记二维码原文和密码。
         log(CWL("已扫到极核二维码，正在加入 Wi-Fi“{1}”…", [String(describing: binding.ssid)]))
@@ -1012,8 +1013,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self else { return }
             if let error {
                 self.log(CWL("加入车机 Wi-Fi 失败：{1}", [String(describing: error.localizedDescription)]))
-                self.alert(CWL("加入 Wi-Fi 失败"), CWL("系统返回：{1}\n\n如果手机已经连上“{2}”，直接点“启动本机 CarPlay”即可；否则请在系统设置里手动连这个 Wi-Fi 再启动。", [String(describing: error.localizedDescription), String(describing: binding.ssid)]))
-                self.statusLabel.text = CWL("加入 Wi-Fi 失败，请手动连接后重试")
+                self.alert(CWL("加入 Wi-Fi 失败"), CWL("系统返回：{1}\n\n请重扫一次（拿稳手机、正对仪表、光线好一点），扫完看状态栏有没有出现 Wi-Fi 图标；或在系统设置里手动连这个 Wi-Fi 再启动。", [String(describing: error.localizedDescription)]))
+                self.statusLabel.text = CWL("加入 Wi-Fi 失败，未绑定，请重扫或手动连接后重试")
                 return
             }
             // 绑定成功：只存 SSID / MAC / 机型，密码绝不存。以后 iOS 靠近车机自动连，不用再扫。

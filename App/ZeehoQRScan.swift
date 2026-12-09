@@ -115,11 +115,19 @@ enum ZeehoWiFiJoiner {
     /// - Parameters:
     ///   - ssid: 车机 Wi-Fi 名（来自扫码）。
     ///   - passphrase: 车机 Wi-Fi 密码（来自扫码）。只用于本次调用，不保存、不记日志。
-    ///   - completion: 主线程回调；error 为 nil = 已加入（或手机已在该网络上）。
+    ///   - completion: 主线程回调；error 为 nil = 已验证真的连上
+    ///     （SSID 对上，且本机拿到 192.168.0.x 地址；读不到 SSID 时退到子网判断）。
+    ///
+    /// 2026-12-09 假成功教训（日志 51abc3d8）：apply() 回调 error==nil 只表示
+    /// iOS 接受了加入请求，不保证真的连上——密码读错一两个字符时也会“成功”，
+    /// 手机实际还连着 5G。所以 apply 之后必须轮询验证，15 秒内没连上就报失败，
+    /// 绝不存绑定、绝不弹“绑定成功”。之前 23:08 那次“成功”不能证明密码对，
+    /// 因为当时手机里本来就存着这个 Wi-Fi。
     static func join(ssid: String, passphrase: String, completion: @escaping (Error?) -> Void) {
-        // 已在目标网络上时直接成功，避免重复申请报错。
-        NEHotspotNetwork.fetchCurrent { network in
-            if network?.ssid == ssid {
+        // 已在目标网络上时直接成功，避免重复申请报错；这里也走一次验证，
+        // 只认 SSID（读不到时认 192.168.0.x 子网），不只凭 fetchCurrent 的旧状态。
+        verifyConnected(ssid: ssid, attemptsLeft: 1) { already in
+            if already {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
@@ -128,7 +136,49 @@ enum ZeehoWiFiJoiner {
             // 以后靠近车机自动连，不用每次扫码。
             configuration.joinOnce = false
             NEHotspotConfigurationManager.shared.apply(configuration) { error in
-                DispatchQueue.main.async { completion(error) }
+                if let error {
+                    DispatchQueue.main.async { completion(error) }
+                    return
+                }
+                // apply 没报错 ≠ 已连上：轮询验证，最多 15 秒（30 次 × 0.5 秒）。
+                verifyConnected(ssid: ssid, attemptsLeft: 30) { connected in
+                    DispatchQueue.main.async {
+                        if connected {
+                            completion(nil)
+                        } else {
+                            LocalDiagnosticLog.append("扫码入网验证失败：15 秒内没连上车机 Wi-Fi“\(ssid)”（SSID 未对上且未拿到 192.168.0.x 地址），可能密码读错，请重扫或手动连接")
+                            completion(NSError(domain: "ZeehoWiFiJoiner", code: 1, userInfo: [NSLocalizedDescriptionKey: "系统接受了加入请求，但 15 秒内手机没连上“\(ssid)”（仍显示 5G、没拿到车机地址）。最可能是扫码把密码读错了一两个字符：请拿稳手机、正对仪表重扫一次；或在系统设置里手动连这个 Wi-Fi 再启动。"]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 一次验证：当前 SSID 就是目标即算连上；SSID 读不到时
+    /// （没连 Wi-Fi，或没给定位权限导致 fetchCurrent 读不到名），
+    /// 退到子网判断——车机永远是 192.168.0.x。SSID 读到了但不是目标时
+    /// 不算连上，哪怕地址恰好也在 192.168.0.x（可能是家里同网段的路由器）。
+    private static func isConnected(ssid: String, completion: @escaping (Bool) -> Void) {
+        NEHotspotNetwork.fetchCurrent { network in
+            if let current = network?.ssid {
+                completion(current == ssid)
+                return
+            }
+            completion(ReceiverConfiguration.wifiIPv4Address()?.hasPrefix("192.168.0.") ?? false)
+        }
+    }
+
+    /// 轮询验证：attemptsLeft 次，每次间隔 0.5 秒。
+    /// 首轮 attemptsLeft=1 只查一次（已在网上的快路）。
+    private static func verifyConnected(ssid: String, attemptsLeft: Int, completion: @escaping (Bool) -> Void) {
+        isConnected(ssid: ssid) { connected in
+            if connected || attemptsLeft <= 1 {
+                completion(connected)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                verifyConnected(ssid: ssid, attemptsLeft: attemptsLeft - 1, completion: completion)
             }
         }
     }

@@ -353,10 +353,19 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   `joinOnce = false`（持久加入，iOS 把 ZEEHO 网络记进系统已知网络，
   以后靠近车机自动连）。权限 `com.apple.developer.networking.HotspotConfiguration`
   已加进 `App/TDSCarKit.entitlements`（原有 wifi-info 保留）。
-  注意接线：`generate_project.py` 里 `CODE_SIGN_ENTITLEMENTS` 指向
-  `$(TDS_WIFI_ENTITLEMENTS)`，之前这个变量在仓库里从未定义过，
-  本次在 `generate_project.py` 里把它定为 `App/TDSCarKit.entitlements`，
-  `TDSCarKit.xcodeproj/project.pbxproj` 也同步改了（CI 每次都会重新生成工程）。
+- 2026-12-09 假成功修复（日志 51abc3d8）：朋友删掉已存的
+  ZEEHO-b73faa 后扫码，日志两次报“绑定完成”，但手机实际没连上
+  （截图仍是 5G）。根因：`apply()` 回调 error==nil 只表示 iOS 接受了
+  加入请求，不保证真的连上；App 从不验证。已改：`ZeehoWiFiJoiner.join`
+  在 apply 成功后轮询验证 15 秒（SSID 对上，且本机拿到 192.168.0.x
+  地址；读不到 SSID 时退到子网判断），没连上就报失败、不存绑定、
+  不弹“绑定成功”，失败提示改为重扫或手动连接。验证失败记进诊断日志
+  （只记 SSID 名，不记密码）。23:08 那次“成功”不能证明密码对，因为
+  当时手机里本来就存着这个 Wi-Fi。测试：删掉已存 Wi-Fi 后重扫，
+  密码读错时应明确报失败；读对时 15 秒内报成功并能投屏。
+  注意接线：`CODE_SIGN_ENTITLEMENTS` 指向 `$(TDS_WIFI_ENTITLEMENTS)`，
+  这个变量在 `generate_project.py` 里早已定义为 `App/TDSCarKit.entitlements`
+  （CI 每次重新生成工程时都会带上），不是这次新加的；本次没动接线。
   CI 是 unsigned 构建，加 entitlement 不影响编译；权限真正生效靠
   轻松签重签时用的配置文件——卖家称已在签名用的 App ID 上打开
   Hotspot Configuration，但是否已重新生成配置文件并重签尚未确认，
