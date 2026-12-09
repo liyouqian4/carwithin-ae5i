@@ -1046,18 +1046,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     /// 省电自停（2026-12-08）：运行中每 30 秒查一次，两个触发条件任一满足就自动全停接收：
-    /// 1）Wi-Fi 丢失：连续 5 分钟没连上车机 Wi-Fi（既不在绑定 SSID 上，也不在 192.168.0.x 子网）；
-    /// 2）无投屏：连续 10 分钟没有在投屏（`*` 软退出停放、开局待命等 SET、探针空等、会话一直没连上）。
-    /// 第 2 条必须有：车机 Wi-Fi 熄火后也不断（固件里开机启动一次、之后没有任何地方会关它，
-    /// 日志 3b83b654 里 10 多个小时都没断），只靠 Wi-Fi 判断会在车边停一整晚。
-    /// 骑行中视频一直在流，不会误触发；`stop()` 里停掉本任务。
+    /// 1）Wi-Fi 丢失：连续 20 分钟没连上车机 Wi-Fi（既不在绑定 SSID 上，也不在 192.168.0.x 子网）；
+    /// 2）无投屏：连续 30 分钟没有在投屏（`*` 软退出停放、开局待命等 SET、探针空等、会话一直没连上）。
+    /// 时长是按送外卖定的：朋友离车送餐可能 10 分钟，5/10 分钟会在送餐途中就停掉，
+    /// 20/30 分钟留一倍余量；相对之前整晚不关，半小时的后台耗电可忽略。
+    /// 停掉后回来自动连：自停不设“用户已退出”抑制（抑制只在按 `*` 时设），
+    /// 蓝牙唤醒一直留着；回来时车机蓝牙重连，断开超 30 秒算新的一程，
+    /// 会清掉 `*` 的抑制并自动启动投屏（前提是开着“车机蓝牙自动唤醒”且绑了 CFMOTO-1332）。
     /// 实测依据（日志 3b83b654）：05:00 `*` 退出后 App 在后台活了 10 多个小时，
     /// 静音保活还自己反复恢复（15:15、15:20 两次），只等探针——必须有断电自停。
     private var autoStopTask: Task<Void, Never>?
-    /// 连续没连上车机 Wi-Fi 超过这个秒数就自动停止接收（5 分钟）。
-    private let wifiAbsentTimeoutSeconds: TimeInterval = 300
-    /// 连续没有投屏超过这个秒数就自动停止接收（10 分钟）。
-    private let idleTimeoutSeconds: TimeInterval = 600
+    /// 连续没连上车机 Wi-Fi 超过这个秒数就自动停止接收（20 分钟）。
+    /// 朋友送外卖时离车可能 10 分钟，5 分钟太短会在送餐途中就停掉——20 分钟留一倍余量。
+    private let wifiAbsentTimeoutSeconds: TimeInterval = 1200
+    /// 连续没有投屏超过这个秒数就自动停止接收（30 分钟）。
+    /// 同上：送外卖离车 10 分钟不能停，30 分钟才停；相对之前整晚不关，30 分钟的后台耗电可忽略。
+    private let idleTimeoutSeconds: TimeInterval = 1800
 
     private func startAutoStopWatchdog() {
         stopAutoStopWatchdog()
@@ -1073,7 +1077,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 } else {
                     let now = Date()
                     if let since = absentSince, now.timeIntervalSince(since) >= self.wifiAbsentTimeoutSeconds {
-                        self.log(CWL("[省电] 已 5 分钟没连上车机 Wi-Fi，自动停止接收"))
+                        self.log(CWL("[省电] 已 20 分钟没连上车机 Wi-Fi，自动停止接收"))
                         DispatchQueue.main.async { [weak self] in self?.stop() }
                         return
                     }
@@ -1085,7 +1089,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 } else {
                     let now = Date()
                     if let since = idleSince, now.timeIntervalSince(since) >= self.idleTimeoutSeconds {
-                        self.log(CWL("[省电] 已 10 分钟没有投屏，自动停止接收"))
+                        self.log(CWL("[省电] 已 30 分钟没有投屏，自动停止接收"))
                         DispatchQueue.main.async { [weak self] in self?.stop() }
                         return
                     }
