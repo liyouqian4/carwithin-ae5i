@@ -117,6 +117,15 @@ git push origin ae5i
 产物是未签名 IPA，下载后在 Windows 上用 Sideloadly / AltStore
 以免费 Apple ID 签名安装（7 天有效，计入 3 个自签 App 上限）。
 
+## 构建号（区分每次构建，2026-12-08）
+
+每次 Actions 构建都会打上唯一尾号，App 里和日志里都能看到，不用再靠文件名区分：
+
+- CI 在打包时把 `CFBundleVersion`（构建号）写成 GitHub Actions 的运行号（`GITHUB_RUN_NUMBER`），把提交短哈希写进 Info.plist 的 `AE5iBuildCommit`，产物 IPA 和工件名也带上这两样，例如 `CarWithin-AE5i-unsigned-r42-6c3b877.ipa`。
+- App 主界面“关于”里的版本行显示为 `版本 1.0.6-ae5i（42 · 6c3b877）`，发布详情页的“当前安装”同样。
+- 诊断日志每次启动接收时先打一行 `版本 1.0.6-ae5i 构建 42 · 6c3b877`，再打“画面计划”，所以导出的日志自带构建身份。
+- 本地构建（没有 CI 盖章）没有提交哈希，只显示构建号。
+
 本地有 Mac 时按上游 `SOURCE-BUILD.md`：
 
 ```sh

@@ -205,6 +205,13 @@ struct ReleaseDetailView: View {
     private var installedBuild: Int {
         Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0
     }
+
+    /// 当前安装的构建号 + 提交短哈希，例如 42 · 6c3b877；本地构建没有提交哈希时只显示构建号。
+    private var installedBuildText: String {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        let commit = Bundle.main.object(forInfoDictionaryKey: "AE5iBuildCommit") as? String ?? ""
+        return commit.isEmpty ? build : "\(build) · \(commit)"
+    }
     private var supportedOS: Bool {
         guard let minimum = release.update?.minimumOSVersion, let required = ReleaseVersion(minimum) else { return true }
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -229,7 +236,7 @@ struct ReleaseDetailView: View {
                     if let update = release.update {
                         Text(CWL("发布构建 {1}", [String(describing: update.build)])).font(.subheadline).foregroundStyle(.secondary)
                     }
-                    Text(CWL("当前安装 {1}（{2}）", [String(describing: installed), String(describing: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-")]))
+                    Text(CWL("当前安装 {1}（{2}）", [String(describing: installed), installedBuildText]))
                         .font(.subheadline).foregroundStyle(.secondary)
                     if let date = release.published_at {
                         Text(date, style: .date).font(.subheadline).foregroundStyle(.secondary)

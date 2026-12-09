@@ -717,6 +717,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let plan = planDisplay()
         return CGFloat(plan.height) / CGFloat(plan.width)
     }
+    /// 本次构建的标识：版本 + 构建号 · 提交短哈希，例如 1.0.6-ae5i（42 · 6c3b877）。
+    /// 提交哈希由 CI 打包时写入 Info.plist 的 AE5iBuildCommit；本地构建没有它时只显示构建号。
+    private static func buildIdentity() -> (version: String, build: String) {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "-"
+        let build = info["CFBundleVersion"] as? String ?? "-"
+        let commit = info["AE5iBuildCommit"] as? String ?? ""
+        return (version, commit.isEmpty ? build : "\(build) · \(commit)")
+    }
+
     private func configureDisplay(_ config: inout ReceiverConfiguration) {
         let plan = planDisplay()
         config.rightHandDrive = driveControl.selectedSegmentIndex == 1
@@ -727,6 +737,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             config.oemIconPNG = customVehicleIcon ?? Self.carButtonIcon
             config.oemIconLabel = String((nameField.text ?? "").prefix(12)).isEmpty ? "极核 AE5i" : String((nameField.text ?? "").prefix(12))
         }
+        let identity = Self.buildIdentity()
+        log(CWL("版本 {1} 构建 {2}", [identity.version, identity.build]))
         log(CWL("画面计划：{1}×{2} @ {3} FPS {4}（极核 AE5i 6.2 寸）", [String(describing: plan.width), String(describing: plan.height), String(describing: plan.fps), String(describing: plan.codec.displayName)]))
         config.zeehoProfile = .zeehoAE5i
         config.zeehoFrameRate = selectedZeehoAE5iFrameRate
@@ -2427,7 +2439,8 @@ extension ReceiverViewController {
         name.adjustsFontForContentSizeCategory = true
         name.accessibilityTraits.insert(.header)
         let version = UILabel()
-        version.text = CWL("版本 {1}（{2}）", [String(describing: info["CFBundleShortVersionString"] as? String ?? "-"), String(describing: info["CFBundleVersion"] as? String ?? "-")])
+        let identity = Self.buildIdentity()
+        version.text = CWL("版本 {1}（{2}）", [identity.version, identity.build])
         version.font = .preferredFont(forTextStyle: .subheadline)
         version.textColor = .secondaryLabel
         version.adjustsFontForContentSizeCategory = true
