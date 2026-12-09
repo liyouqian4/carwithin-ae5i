@@ -370,11 +370,33 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   轻松签重签时用的配置文件——卖家称已在签名用的 App ID 上打开
   Hotspot Configuration，但是否已重新生成配置文件并重签尚未确认，
   必须装重签后的新包才能验证。
-- 一次绑定：扫码+入网成功后，只把 SSID（以及 MAC / 机型，仅用于显示）
-  存进 UserDefaults，密码绝不存。首页扫码入口在已绑定时显示
+- 2026-12-09 扫码后点启动仍弹 Wi-Fi 密码绑定（已实施，用户 03:31 批准）：
+  扫码绑定只存 SSID/MAC/机型进 ZeehoBindingStore，不碰 WiFiPresetStore，
+  不填 ssidField/passwordField，不把密码存 Keychain。而 startReceiver 里
+  needsNetworkDetails 硬编码 true，车机网络又不是开放网络，所以
+  passwordField 为空就一定弹设置页的 Wi-Fi 编辑页（revealSettings(wifi: true)），
+  让用户手动“绑定” Wi-Fi 密码。已改（ReceiverViewController.joinScannedWiFi）：
+  绑定成功后把密码存进 Keychain（WiFiCredentials.save，钥匙串不可用时只留
+  本次运行内存，失败记日志但不拦绑定成功）并建预设（WiFiPresetStore.upsert，
+  信道 36、非开放网络）、填好字段（applyWiFiPreset），点启动直接过。
+  等于改掉了“密码只用于当次入网，绝不保存”的设计，但密码存在 iOS 钥匙串里，
+  和手动输入后保存是一回事。失败提示里“看状态栏有没有 Wi-Fi 图标”也改了，
+  改为“在设置 > 无线局域网里确认有没有打勾”（车机 Wi-Fi 没外网时状态栏
+  本来就不显示 Wi-Fi 图标，用户 03:30 纠正）。
+- 一次绑定：扫码+入网成功后，把 SSID（以及 MAC / 机型，仅用于显示）
+  存进 UserDefaults；密码存进 iOS 钥匙串并建好 Wi-Fi 预设
+  （2026-12-09 用户批准），点“启动本机 CarPlay”直接过，不再弹密码绑定。
+  首页扫码入口在已绑定时显示
   “已绑定：ZEEHO-b73faa”，不再提示扫码；只有未绑定、或点“重新绑定”
   时才扫。之后每次骑行：iOS 自动连 Wi-Fi → App 自动发现 PXC →
   待命模式等按 SET，不需要再扫码。
+- 2026-12-09 用户问（先记下，不改）：初始界面没扫码，为什么已显示
+  “已绑定：ZEEHO-b73faa”？因为绑定是 App 自己存在 UserDefaults
+  （zeehoBoundSSID）里的，之前某次扫码成功后就一直留着，打开 App
+  就读出来显示。系统设置里删掉 Wi-Fi 只删 iOS 的已知网络，不清 App
+  的绑定记录。所以“已绑定”只表示以前扫码成功过，不代表手机现在连着
+  这个 Wi-Fi 或系统里还存着它。以后可考虑打开 App 时核对绑定的 SSID
+  是否还在系统已知网络里，不在就提示重新绑定或清掉显示。
 - 待命模式（默认关）：设置 → 输出设置 → “待命模式：按 SET 再投屏”
   （UserDefaults 键 `zeehoStandbyMode`）。开启时，PXC 握手和媒体协商
   成功后先不发视频，保持 PXC 连接，界面显示“已连接，等待按 SET 进入投屏”，

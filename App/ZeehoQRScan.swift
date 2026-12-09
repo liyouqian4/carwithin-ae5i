@@ -8,11 +8,12 @@ import Vision
 /// 极核二维码解析结果。
 ///
 /// 二维码内容是极核后台的 app_download 链接，带车机 Wi-Fi 的 SSID 和密码等参数。
-/// 密码只存在这个结构体的内存里，调用方必须只把它传给当次入网调用，
+/// 密码只存在这个结构体的内存里；入网成功后调用方把它存进 iOS 钥匙串
+/// 并建好 Wi-Fi 预设（2026-12-09 用户批准），点启动直接过。
 /// 绝不存 UserDefaults、文件或日志，也不打印二维码原文。
 struct ZeehoQRBinding {
     let ssid: String
-    /// Wi-Fi 密码：只用于当次入网调用，绝不保存、不记日志。
+    /// Wi-Fi 密码：入网成功后存进 iOS 钥匙串（并建 Wi-Fi 预设），不记日志。
     let passphrase: String
     /// 仪表 MAC（仅用于绑定记录/显示）。
     let mac: String?

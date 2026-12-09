@@ -1003,8 +1003,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         present(UINavigationController(rootViewController: scanner), animated: true)
     }
 
-    /// 扫码绑定：加入车机 Wi-Fi（密码只用于当次入网，绝不保存、不记日志），
-    /// 验证真的连上后才存 SSID / MAC / 机型。验证失败不存绑定、不报成功（2026-12-09 假成功教训）。
+    /// 扫码绑定：加入车机 Wi-Fi，验证真的连上后才存 SSID / MAC / 机型。
+    /// 验证失败不存绑定、不报成功（2026-12-09 假成功教训）。
+    /// 绑定成功后同时把密码存进 Keychain 并建好 Wi-Fi 预设（2026-12-09 用户批准）：
+    /// 这样点“启动本机 CarPlay”时密码栏已有内容，直接启动，不再弹 Wi-Fi 密码绑定。
+    /// 密码只存进 iOS 钥匙串（钥匙串不可用时只留本次运行内存），不记日志、不存明文。
     private func joinScannedWiFi(_ binding: ZeehoQRBinding) {
         // 只记 Wi-Fi 名，不记二维码原文和密码。
         log(CWL("已扫到极核二维码，正在加入 Wi-Fi“{1}”…", [String(describing: binding.ssid)]))
@@ -1013,12 +1016,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self else { return }
             if let error {
                 self.log(CWL("加入车机 Wi-Fi 失败：{1}", [String(describing: error.localizedDescription)]))
-                self.alert(CWL("加入 Wi-Fi 失败"), CWL("系统返回：{1}\n\n请重扫一次（拿稳手机、正对仪表、光线好一点），扫完看状态栏有没有出现 Wi-Fi 图标；或在系统设置里手动连这个 Wi-Fi 再启动。", [String(describing: error.localizedDescription)]))
+                self.alert(CWL("加入 Wi-Fi 失败"), CWL("系统返回：{1}\n\n请重扫一次（拿稳手机、正对仪表、光线好一点），在设置 > 无线局域网里确认“{2}”有没有打勾；或在系统设置里手动连这个 Wi-Fi 再启动。", [String(describing: error.localizedDescription), String(describing: binding.ssid)]))
                 self.statusLabel.text = CWL("加入 Wi-Fi 失败，未绑定，请重扫或手动连接后重试")
                 return
             }
-            // 绑定成功：只存 SSID / MAC / 机型，密码绝不存。以后 iOS 靠近车机自动连，不用再扫。
+            // 绑定成功：存 SSID / MAC / 机型；同时把密码存进 Keychain 并建好 Wi-Fi 预设，
+            // 点“启动本机 CarPlay”直接过，不再弹 Wi-Fi 密码绑定。
             ZeehoBindingStore.save(ssid: binding.ssid, mac: binding.mac, model: binding.model)
+            do {
+                try WiFiCredentials.save(binding.passphrase, for: binding.ssid)
+            } catch {
+                self.log(CWL("扫码绑定：保存 Wi-Fi 密码失败：{1}，启动时仍需手动输入", [String(describing: error.localizedDescription)]))
+            }
+            WiFiPresetStore.upsert(ssid: binding.ssid, channel: 36, isOpen: false)
+            self.applyWiFiPreset(WiFiPreset(ssid: binding.ssid, channel: 36, isOpen: false))
             self.refreshQRBinding()
             self.log(CWL("已加入车机 Wi-Fi“{1}”，绑定完成", [String(describing: binding.ssid)]))
             self.statusLabel.text = CWL("已加入车机 Wi-Fi，点“启动本机 CarPlay”开始投屏")
