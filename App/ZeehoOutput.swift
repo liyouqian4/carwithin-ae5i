@@ -75,6 +75,9 @@ final class ZeehoOutput {
     /// `*` 软退出：是否正停放等 SET，供按键入口拦截 SET / 切前台用。
     var isSoftParked: Bool { session?.isSoftParked ?? false }
 
+    /// 是否正在投屏（视频在流），供省电看门狗用。
+    var isCasting: Bool { session?.isCasting ?? false }
+
     func stop() {
         guard let previous = session else { return }
         session = nil
@@ -199,6 +202,14 @@ final class ZeehoOutput {
         /// `*` 软退出：是否正停放等 SET（按键入口用它判断要不要拦截 SET / 切前台）。
         var isSoftParked: Bool {
             lock.withLock { softParked && !cancelled }
+        }
+
+        /// 是否正在投屏（视频在流）：会话存在、没在开局待命等 SET、没被 `*` 软退出停放。
+        /// 注意正常投屏时 standbyReleased 也是 false（只在待命/恢复路径里置位），
+        /// 所以不能拿 standbyReleased 判断；待命等 SET 看 standbyParked，`*` 停放看 softParked。
+        /// 省电看门狗用它判断“有没有在投屏”，不靠 Wi-Fi（车机 Wi-Fi 熄火后也不断，见 AE5I.md）。
+        var isCasting: Bool {
+            lock.withLock { !standbyParked && !softParked && !cancelled }
         }
 
         /// `*` 软退出：发停止投屏通知、停视频，会话与心跳保持，仪表留在绑定状态。

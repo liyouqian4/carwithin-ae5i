@@ -242,6 +242,9 @@ final class NativeReceiver {
     /// 和 `stopZeehoOutput()`（硬停输出、关 PXC）不同：这里不关连接。
     func parkZeehoOutput() { queue.async { [weak self] in self?.zeeho.park() } }
 
+    /// 是否正在投屏（视频在流），供省电看门狗用；直接读会话状态，不经过队列。
+    func isActivelyCasting() -> Bool { zeeho.isCasting }
+
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.

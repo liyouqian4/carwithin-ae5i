@@ -1045,40 +1045,59 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
-    /// 车机 Wi-Fi 丢失自停（省电）：运行中每 30 秒查一次，连续 5 分钟没连上车机 Wi-Fi
-    ///（既不在绑定 SSID 上，也不在 192.168.0.x 子网），说明没在骑车了，自动全停接收。
-    /// 骑行中 Wi-Fi 一直在，不会误触发；`stop()` 里停掉本任务。
+    /// 省电自停（2026-12-08）：运行中每 30 秒查一次，两个触发条件任一满足就自动全停接收：
+    /// 1）Wi-Fi 丢失：连续 5 分钟没连上车机 Wi-Fi（既不在绑定 SSID 上，也不在 192.168.0.x 子网）；
+    /// 2）无投屏：连续 10 分钟没有在投屏（`*` 软退出停放、开局待命等 SET、探针空等、会话一直没连上）。
+    /// 第 2 条必须有：车机 Wi-Fi 熄火后也不断（固件里开机启动一次、之后没有任何地方会关它，
+    /// 日志 3b83b654 里 10 多个小时都没断），只靠 Wi-Fi 判断会在车边停一整晚。
+    /// 骑行中视频一直在流，不会误触发；`stop()` 里停掉本任务。
     /// 实测依据（日志 3b83b654）：05:00 `*` 退出后 App 在后台活了 10 多个小时，
     /// 静音保活还自己反复恢复（15:15、15:20 两次），只等探针——必须有断电自停。
-    private var wifiWatchdogTask: Task<Void, Never>?
+    private var autoStopTask: Task<Void, Never>?
     /// 连续没连上车机 Wi-Fi 超过这个秒数就自动停止接收（5 分钟）。
     private let wifiAbsentTimeoutSeconds: TimeInterval = 300
+    /// 连续没有投屏超过这个秒数就自动停止接收（10 分钟）。
+    private let idleTimeoutSeconds: TimeInterval = 600
 
-    private func startWiFiWatchdog() {
-        stopWiFiWatchdog()
-        wifiWatchdogTask = Task { [weak self] in
+    private func startAutoStopWatchdog() {
+        stopAutoStopWatchdog()
+        autoStopTask = Task { [weak self] in
             var absentSince: Date?
+            var idleSince: Date?
             while let self, !Task.isCancelled, self.running {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard !Task.isCancelled, self.running else { return }
+                // 触发 1：车机 Wi-Fi 丢失 5 分钟。
                 if await self.isOnBikeWiFi() {
                     absentSince = nil
-                    continue
+                } else {
+                    let now = Date()
+                    if let since = absentSince, now.timeIntervalSince(since) >= self.wifiAbsentTimeoutSeconds {
+                        self.log(CWL("[省电] 已 5 分钟没连上车机 Wi-Fi，自动停止接收"))
+                        DispatchQueue.main.async { [weak self] in self?.stop() }
+                        return
+                    }
+                    if absentSince == nil { absentSince = now }
                 }
-                let now = Date()
-                if let since = absentSince, now.timeIntervalSince(since) >= self.wifiAbsentTimeoutSeconds {
-                    self.log(CWL("[省电] 已 5 分钟没连上车机 Wi-Fi，自动停止接收"))
-                    DispatchQueue.main.async { [weak self] in self?.stop() }
-                    return
+                // 触发 2：连续 10 分钟没有在投屏（与 Wi-Fi 无关，车机 Wi-Fi 熄火后也不断）。
+                if self.receiver.isActivelyCasting() {
+                    idleSince = nil
+                } else {
+                    let now = Date()
+                    if let since = idleSince, now.timeIntervalSince(since) >= self.idleTimeoutSeconds {
+                        self.log(CWL("[省电] 已 10 分钟没有投屏，自动停止接收"))
+                        DispatchQueue.main.async { [weak self] in self?.stop() }
+                        return
+                    }
+                    if idleSince == nil { idleSince = now }
                 }
-                if absentSince == nil { absentSince = now }
             }
         }
     }
 
-    private func stopWiFiWatchdog() {
-        wifiWatchdogTask?.cancel()
-        wifiWatchdogTask = nil
+    private func stopAutoStopWatchdog() {
+        autoStopTask?.cancel()
+        autoStopTask = nil
     }
 
     /// 是否正连着车机 Wi-Fi。能读到 SSID 且绑过时只信 SSID；
@@ -1405,8 +1424,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ZeehoBLEWake.clearUserExited()
         exitExitedIdleListening()
         softParkedAfterStar = false
-        // 启动车机 Wi-Fi 丢失自停：连续 5 分钟没连上车机 Wi-Fi 就自动全停（省电）。
-        startWiFiWatchdog()
+        // 启动省电自停：连续 5 分钟没连上车机 Wi-Fi，或连续 10 分钟没有投屏，就自动全停。
+        startAutoStopWatchdog()
         antBMS.recordingVehicleName = "极核 AE5i"
         antBMS.setReceiving(true)
         startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
@@ -1497,7 +1516,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 全停：`*` 退出后的软退出停放 / 空闲监听也结束（探针停掉），蓝牙唤醒的等 Wi-Fi 任务也取消，
         // 否则等 Wi-Fi 一到又会把刚停掉的会话重新拉起来。
         exitExitedIdleListening()
-        stopWiFiWatchdog()
+        stopAutoStopWatchdog()
         softParkedAfterStar = false
         bleWakeWaitTask?.cancel()
         bleWakeWaitTask = nil
