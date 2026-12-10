@@ -22,6 +22,9 @@ struct ReceiverConfiguration {
     var zeehoAutomaticAddress = false
     /// 待命模式：连上仪表后先不发视频，等仪表按 SET 再开始投屏。默认关。
     var zeehoStandbyMode = false
+    /// 回家访问模式：control 0 回原生主界面后，握手循环维持连接、不推视频，等原生主界面按 SET。
+    /// 只由“待命画面下按 BACK 回家”触发（ReceiverViewController forceHomeWait），不进设置开关。
+    var zeehoHomeWaitMode = false
     var zeehoProfile: TailingDisplayProfile = .zeehoAE5i
     var zeehoFrameRate: ZeehoFrameRate = .fps25
     var zeehoVideoMode: ZeehoVideoMode = .transcode

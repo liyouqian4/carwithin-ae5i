@@ -122,6 +122,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// `*` 退出后待命重连的尝试次数：仪表刚收 control 0 就重连，偶尔会被拒，
     /// 最多试 3 次，之后回退到空闲监听探针；待命会话一旦等上 SET 就清零。
     private var starStandbyReconnectAttempts = 0
+    /// 回家访问状态：true = 已回原生主界面，握手循环维持连接、等仪表按 SET 回 CarPlay。
+    private var homeWaitActive = false
+    /// 回家访问重连轮数：握手循环每次掐断→重连记一次（诊断用，日志里看得到）。
+    private var homeWaitRounds = 0
     private var exitedAt: Date?
     /// 空闲监听的探测目标（进入监听时在主线程解析好：上次自动发现的仪表 IP，
     /// 没有就用手动填的仪表 IP，默认 192.168.0.1）。
@@ -484,6 +488,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.stop()
             self.statusLabel.text = message
         }
+        receiver.onGoHomeRequested = { [weak self] in self?.goHomeFromStandby() }
+        receiver.onZeehoHomeWait = { [weak self] waiting in self?.handleZeehoHomeWait(waiting) }
+        receiver.onZeehoHomeWaitFailure = { [weak self] message in self?.handleZeehoHomeWaitFailure(message) }
         receiver.onCarUIRequested = { [weak self] in
             guard let self else { return }
             self.log(CWL("在 CarPlay 中点按了 CarWithin 车辆按钮"))
@@ -1216,6 +1223,58 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startButton.configuration?.image = UIImage(systemName: "play.fill")
     }
 
+    /// 待命画面下按 BACK = 回家：进回家访问模式。
+    /// control 0 已由 goHome() 发出（或因没发过 control 1 而跳过）；这里只做界面层状态切换：
+    /// 置 homeWaitActive——会话死后走回家访问无限握手重连（handleZeehoHomeWaitFailure），
+    /// 不走 `*` 停放的 3 次待命重连 / 空闲监听回退。
+    private func goHomeFromStandby() {
+        guard running else { return }
+        homeWaitActive = true
+        homeWaitRounds = 0
+        softParkedAfterStar = false
+        standbyButtons.isHidden = true
+        log(CWL("[回家] 已回原生主界面：握手循环维持连接，仪表上调完设置按 SET 可回 CarPlay"))
+        statusLabel.text = CWL("已回原生主界面：正在握手循环维持连接，调完设置按 SET 回 CarPlay")
+        updateZeehoStatus(CWL("已回原生主界面：握手循环维持连接，调完设置按 SET 回 CarPlay"))
+        startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
+        startButton.configuration?.image = UIImage(systemName: "stop.fill")
+    }
+
+    /// 回家访问状态变化：waiting = 已连接、握手循环维持中；false = 已切回 live 或已退出回家访问。
+    private func handleZeehoHomeWait(_ waiting: Bool) {
+        guard running else { return }
+        if waiting {
+            homeWaitActive = true
+            statusLabel.text = CWL("已回原生主界面：正在握手循环维持连接，调完设置按 SET 回 CarPlay")
+        } else {
+            // 已切回 live（SET 到了）：回家访问结束，`[0x748]==2` 劫持只在导航页，
+            // 设置页调参时重连不会把用户拉走（见 native-settings-access.md §2）。
+            homeWaitActive = false
+            softParkedAfterStar = false
+            statusLabel.text = CWL("已恢复投屏")
+        }
+    }
+
+    /// 回家访问下会话断开：仪表约 11 秒掐断是设计内的循环，无限重连握手，
+    /// 不计失败、不回空闲监听；直到回投屏（handleZeehoHomeWait(false)）或看门狗 30 分钟自停。
+    private func handleZeehoHomeWaitFailure(_ message: String) {
+        guard running else { return }
+        // onHomeWaitFailure 只在回家访问模式下触发；失败本身就证明正在回家访问，
+        // 不依赖 homeWaitActive（goHomeFromStandby 是主线程异步回调，可能还没跑到）。
+        homeWaitActive = true
+        homeWaitRounds += 1
+        log(message)
+        log(CWL("[回家访问] 第 {1} 轮重连握手…", [String(homeWaitRounds)]))
+        if startReceiver(automatic: true, forceHomeWait: true) {
+            statusLabel.text = CWL("已回原生主界面：正在握手循环维持连接，调完设置按 SET 回 CarPlay")
+            return
+        }
+        // 启动失败（Wi-Fi 掉了等）：回空闲监听探针，探到仪表再重连。
+        homeWaitActive = false
+        enterExitedIdleListening()
+        statusLabel.text = message
+    }
+
     /// 进空闲监听：每 2 秒探一次仪表 10930。探针本身不重连，
     /// 只有同时满足三条才重连（见 checkExitedIdleProbe）。
     private func enterExitedIdleListening() {
@@ -1420,7 +1479,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     ///   供 `*` 退出后待命重连用：会话连着、推待命画面保活、等仪表按 SET。
     ///   强制待命重连时不清除 `softParkedAfterStar`（仍在 `*` 停放状态里，
     ///   待命会话一旦失败还要再试；开始投屏时由 onZeehoStandby(false) 清除）。
-    private func startReceiver(automatic: Bool, forceStandby: Bool = false) -> Bool {
+    /// - forceHomeWait：`true` 时强制回家访问模式（不看任何开关），
+    ///   供回家访问握手循环重连用：只握手、不推视频、等原生主界面按 SET。
+    private func startReceiver(automatic: Bool, forceStandby: Bool = false, forceHomeWait: Bool = false) -> Bool {
         if !restartingAutomatically { networkRestartCount = 0 }
         clearStartupHint()
         updateCheckTask?.cancel()
@@ -1460,6 +1521,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         configureDisplay(&config)
         // `*` 退出后待命重连：不管待命开关，都强制待命（连上、推待命画面保活、等 SET）。
         if forceStandby { config.zeehoStandbyMode = true }
+        // 回家访问握手循环重连：只握手、不推视频、等原生主界面按 SET。
+        // 同时强制关掉待命开关——两者都开时 start() 会先走待命分支（推卡片、发 control 1），
+        // 会把用户从设置页拉走；回家访问必须独占。
+        if forceHomeWait { config.zeehoHomeWaitMode = true; config.zeehoStandbyMode = false }
         do { try config.validate(requiresWiFiCredentials: requiresWiFiCredentials) } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
             statusLabel.text = error.localizedDescription
@@ -1529,7 +1594,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.waitingForNetwork = false
                     self.setEditing(true)
                     self.restartingAutomatically = self.networkRestartCount > 0
-                    self.startReceiver(automatic: automatic)
+                    // 回家访问中 Wi-Fi 掉了又回来：仍进回家访问握手循环，不回 live。
+                    self.startReceiver(automatic: automatic, forceHomeWait: self.homeWaitActive)
                     self.restartingAutomatically = false
                     return
                 }
@@ -1559,9 +1625,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                       self.networkRestartCount < 2, UIApplication.shared.applicationState == .active else { continue }
                 self.networkRestartCount += 1
                 self.log(CWL("启动期间 Wi-Fi 已切换或恢复，使用当前地址重新连接 CarPlay"))
+                // 先记下回家访问状态：stop() 会清 homeWaitActive，重连时要靠它恢复。
+                let wasHomeWaiting = self.homeWaitActive
                 self.stop(keepVehicleNavigation: true)
                 self.restartingAutomatically = true
-                self.startReceiver(automatic: true)
+                self.startReceiver(automatic: true, forceHomeWait: wasHomeWaiting)
                 self.restartingAutomatically = false
                 return
             }
@@ -1578,6 +1646,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         exitExitedIdleListening()
         stopAutoStopWatchdog()
         softParkedAfterStar = false
+        homeWaitActive = false
+        homeWaitRounds = 0
         bleWakeWaitTask?.cancel()
         bleWakeWaitTask = nil
         localStartupID = nil

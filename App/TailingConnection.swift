@@ -39,6 +39,10 @@ final class TailingConnection: @unchecked Sendable {
     /// 调用方（ZeehoOutput.Session）把它接到 NativeReceiver 的按键翻译器。
     /// nil = 只记日志、不转发（默认）。
     private let onKeyEvent: ((ZeehoKeyEvent) -> Void)?
+    /// 媒体启动（0x70）到达回调：每次仪表发 0x70 都带上当前 uptime。
+    /// 调用方（ZeehoOutput.Session）只在回家访问循环里用它——0x70 在握手时也会来一次，
+    /// 调用方按时间过滤，只认循环开始后的“重复 0x70”。nil = 不通知（默认）。
+    private let onMediaStart: ((Double) -> Void)?
     private let condition = NSCondition()
     private var resources: [TailingSocket] = []
     private var timers: [DispatchSourceTimer] = []
@@ -71,11 +75,13 @@ final class TailingConnection: @unchecked Sendable {
          ports: TailingPorts = .ios, identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
          onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
          deferMirrorStart: Bool = false,
+         onMediaStart: ((Double) -> Void)? = nil,
          log: @escaping (String) -> Void) {
         self.localIP = localIP; self.targetIP = targetIP; self.profile = profile; self.phone = phone
         self.ports = ports; self.identityProvider = identityProvider; self.log = log
         self.onKeyEvent = onKeyEvent
         self.deferMirrorStart = deferMirrorStart
+        self.onMediaStart = onMediaStart
     }
 
     @discardableResult
@@ -475,22 +481,26 @@ final class TailingConnection: @unchecked Sendable {
         condition.broadcast()
     }
 
-    /// 发 0x20590 {"control": 0} 让仪表回原生界面，但不关连接、不断心跳。
-    /// 注意：`*` 软退出已不再调它——实测 control 0 会让仪表关整个会话
-    /// （日志 6aee447d），`*` 改走待命画面保活（ZeehoOutput.parkForSoftExit）。
-    /// 目前没有调用方，保留作备用；只在会话还活着、且发过 control 1 时才发；
-    /// 待命 defer 时还没发过 control 1，直接返回，不发无意义的 control 0。
-    /// 发失败只记日志，不抛错（调用方不按连接失败处理）。
-    func stopMirror() {
+    /// 发 0x20590 {"control": 0} 让仪表回原生界面。
+    /// 实测 control 0 会让仪表约 1 秒后关整个会话（日志 2f59a4ad、6aee447d），
+    /// 所以只在“回家”时调它（待命画面下按 BACK → 回原生主界面，进回家访问模式）；
+    /// `*` 软退出不调它，改走待命画面保活（ZeehoOutput.parkForSoftExit）。
+    /// 只在会话还活着、且发过 control 1 时才发；待命 defer 时还没发过 control 1，
+    /// 直接返回 false，不发无意义的 control 0。发失败只记日志、不抛错。
+    /// - Returns: true = 已发出 control 0；false = 没发（没发过 control 1 或会话已死）。
+    @discardableResult
+    func stopMirror() -> Bool {
         condition.lock()
         let reverse = (failure == nil && mirrorControlSent) ? reverseControl : nil
         condition.unlock()
-        guard let reverse else { return }
+        guard let reverse else { return false }
         do {
             try sendMirrorControl(reverse, start: false, identifier: UInt32.max, timeout: 0.25)
-            log(CWL("极核已发送停止投屏通知（软退出，会话保持）"))
+            log(CWL("极核已发送停止投屏通知（control 0）"))
+            return true
         } catch {
             log(CWL("极核停止通知发送失败：{1}", [String(describing: error.localizedDescription)]))
+            return false
         }
     }
 
@@ -583,6 +593,8 @@ final class TailingConnection: @unchecked Sendable {
                 guard ready else { throw TailingError.protocolFailure(CWL("仪表在配置完成前请求媒体启动")) }
                 try socket.write(TailingProtocol.auxiliary(0x71, token: request.token))
                 condition.lock(); mediaStarted = true; condition.broadcast(); condition.unlock()
+                // 回家访问诊断：每次 0x70 都通知调用方（带 uptime）；调用方只认循环开始后的重复 0x70。
+                onMediaStart?(ProcessInfo.processInfo.systemUptime)
                 continue
             case 0x40: response = 0x41
             case 0x30:

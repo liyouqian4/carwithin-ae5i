@@ -27,7 +27,10 @@ final class ZeehoOutput {
                onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
                standbyMode: Bool = false,
                onStandby: ((Bool) -> Void)? = nil,
-               onStandbyFailure: ((String) -> Void)? = nil) {
+               onStandbyFailure: ((String) -> Void)? = nil,
+               homeWaitMode: Bool = false,
+               onHomeWait: ((Bool) -> Void)? = nil,
+               onHomeWaitFailure: ((String) -> Void)? = nil) {
         stop()
         // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
         // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
@@ -49,7 +52,9 @@ final class ZeehoOutput {
                            profileLevel: level, encodeProfileName: encodeProfile.title, phone: phone,
                            onState: onState, onLog: onLog, requestKeyframe: requestKeyframe,
                            onKeyEvent: onKeyEvent, standbyMode: standbyMode,
-                           onStandby: onStandby, onStandbyFailure: onStandbyFailure)
+                           onStandby: onStandby, onStandbyFailure: onStandbyFailure,
+                           homeWaitMode: homeWaitMode, onHomeWait: onHomeWait,
+                           onHomeWaitFailure: onHomeWaitFailure)
         session = next
         let overlay = bmsImage, configuration = bmsConfiguration
         queue.async {
@@ -75,6 +80,11 @@ final class ZeehoOutput {
 
     /// `*` 软退出：是否正停放等 SET，供按键入口拦截 SET / 切前台用。
     var isSoftParked: Bool { session?.isSoftParked ?? false }
+
+    /// 待命画面下按 BACK = 回家：发 control 0 回原生主界面，进回家访问模式。
+    /// 返回 true = 已接受回家请求（只在待命画面态有效，重复按 BACK 只执行一次）。
+    @discardableResult
+    func goHome() -> Bool { session?.goHome() ?? false }
 
     /// 是否正在投屏（视频在流），供省电看门狗用。
     var isCasting: Bool { session?.isCasting ?? false }
@@ -143,6 +153,24 @@ final class ZeehoOutput {
         /// parked = 当前正等 SET。
         private var standbyReleased = false
         private var standbyParked = false
+        /// 回家访问模式（ReceiverViewController forceHomeWait 时才 true）：
+        /// control 0 回原生主界面后，握手循环维持连接、不推视频，等原生主界面按 SET。
+        private let homeWaitMode: Bool
+        private let onHomeWait: ((Bool) -> Void)?
+        private let onHomeWaitFailure: ((String) -> Void)?
+        /// 回家访问状态（lock 保护）：homeWaitRequested = 待命画面下按了 BACK，正在回原生主界面；
+        /// homeWaiting = 当前会话正在握手循环里等 SET；homeReleased = 已检测到 SET、切回 live。
+        /// homeWaitRequested 在 beginCasting 恢复 live 时清掉——此后会话死了不再走回家访问回退。
+        private var homeWaitRequested = false
+        private var homeWaiting = false
+        private var homeReleased = false
+        /// 按 BACK 发 control 0 的时刻（uptime）：control 0 已发 5 秒会话仍在，
+        /// 说明仪表没按预期关会话，主动断开进握手循环，不卡在待命画面上。
+        private var goHomeAt = -Double.infinity
+        /// 回家访问循环开始的时刻（uptime）：只认这之后的重复 0x70，握手时的那次不算。
+        private var homeWaitLoopStartedAt: Double?
+        /// 循环开始后收到的重复 0x70 时刻（uptime 列表，lock 保护）。
+        private var repeatMediaStarts: [Double] = []
         /// `*` 软退出停放（lock 保护）：会话留着、只停视频，等 SET / 切前台再恢复。
         /// 与开局待命（standbyMode）不同：这是中途停放，不依赖待命开关。
         private var softParked = false
@@ -166,7 +194,9 @@ final class ZeehoOutput {
              phone: TailingPhoneInfo, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
              requestKeyframe: @escaping () -> Void, onKeyEvent: ((ZeehoKeyEvent) -> Void)? = nil,
              standbyMode: Bool = false, onStandby: ((Bool) -> Void)? = nil,
-             onStandbyFailure: ((String) -> Void)? = nil) {
+             onStandbyFailure: ((String) -> Void)? = nil,
+             homeWaitMode: Bool = false, onHomeWait: ((Bool) -> Void)? = nil,
+             onHomeWaitFailure: ((String) -> Void)? = nil) {
             self.queue = queue
             self.frameRate = frameRate
             self.sourceSize = sourceSize
@@ -175,16 +205,35 @@ final class ZeehoOutput {
             self.profileLevel = profileLevel
             self.encodeProfileName = encodeProfileName
             self.standbyMode = standbyMode
-            self.mirrorDeferred = standbyMode
+            self.mirrorDeferred = standbyMode || homeWaitMode
             self.onStandby = onStandby
             self.onStandbyFailure = onStandbyFailure
+            self.homeWaitMode = homeWaitMode
+            self.onHomeWait = onHomeWait
+            self.onHomeWaitFailure = onHomeWaitFailure
             // AE5i 私人版：永远兼容转码，不走直传。
             self.usesRelay = false
-            self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
-                profile: profile, phone: phone, onKeyEvent: onKeyEvent, deferMirrorStart: standbyMode, log: onLog)
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
+            // connection 放最后建：onMediaStart 闭包捕获 self，必须等全部属性初始化完。
+            // 回家访问与开局待命一样握手时先不发 control 1（defer），control 1 由恢复时补发。
+            self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
+                profile: profile, phone: phone, onKeyEvent: onKeyEvent,
+                deferMirrorStart: standbyMode || homeWaitMode,
+                onMediaStart: { [weak self] at in self?.recordMediaStart(at: at) }, log: onLog)
+        }
+
+        /// 0x70 到达（TailingConnection 回调，auxiliary 线程）：只记回家访问循环开始后的重复 0x70，
+        /// 握手时的那次不算。到达时间记进诊断日志，供确认 SET 信号是 0x72 还是 0x70。
+        private func recordMediaStart(at time: Double) {
+            let logged: (elapsed: Double, count: Int)? = lock.withLock {
+                guard let startedAt = homeWaitLoopStartedAt, homeWaiting, time > startedAt else { return nil }
+                repeatMediaStarts.append(time)
+                return (time - startedAt, repeatMediaStarts.count)
+            }
+            guard let logged else { return }
+            onLog(String(format: "[回家访问] 媒体启动 0x70 到达（进入 home-wait 后 %.1f 秒，第 %d 次）", logged.elapsed, logged.count))
         }
 
         // Output-queue only. Once compositing is needed, remain in transcode
@@ -214,14 +263,16 @@ final class ZeehoOutput {
             lock.withLock { softParked && !cancelled }
         }
 
-        /// 是否正在投屏（live 视频在流）：会话存在、没在开局待命等 SET、没被 `*` 软退出停放。
+        /// 是否正在投屏（live 视频在流）：会话存在、没在开局待命等 SET、没被 `*` 软退出停放、
+        /// 没在回家访问握手循环里。
         /// 待命画面保活时视频也在流，但推的是静态卡、不算 live 投屏，所以这里仍为 false；
-        /// 省电看门狗用它判断“有没有在投屏”，待命画面 30 分钟无 live 投屏仍自动停（语义不变）。
+        /// 回家访问只握手、不推视频，同样不算投屏。
+        /// 省电看门狗用它判断“有没有在投屏”，待命画面 / 回家访问 30 分钟无 live 投屏仍自动停（语义不变）。
         /// 注意正常投屏时 standbyReleased 也是 false（只在待命/恢复路径里置位），
         /// 所以不能拿 standbyReleased 判断；待命等 SET 看 standbyParked，`*` 停放看 softParked。
         /// 不靠 Wi-Fi（车机 Wi-Fi 熄火后也不断，见 AE5I.md）。
         var isCasting: Bool {
-            lock.withLock { !standbyParked && !softParked && !cancelled }
+            lock.withLock { !standbyParked && !softParked && !homeWaiting && !cancelled }
         }
 
         /// `*` 软退出：不再发 0x20590 control 0——实测 control 0 会让仪表关整个会话
@@ -240,25 +291,55 @@ final class ZeehoOutput {
             onLog(CWL("[* 退出] 进入待命画面保活（5 FPS），会话保持，仪表按 SET 可直接重新进入"))
         }
 
+        /// 待命画面下按 BACK = 回家：发 0x20590 control 0（仪表约 1 秒后关会话、回原生主界面），
+        /// 置 homeWaitRequested——会话死后不走待命重连，走回家访问无限握手循环。
+        /// 只在待命画面态（开局待命 standbyParked / `*` 停放 softParked）有效；
+        /// 重复按 BACK 只执行一次（第二次直接返回 false）。
+        /// - Returns: true = 已接受回家请求（发了 control 0，或 control 1 没发过所以跳过但仍进回家流程）。
+        @discardableResult
+        func goHome() -> Bool {
+            let shouldGo = lock.withLock { () -> Bool in
+                guard !cancelled, !homeWaitRequested, (softParked || standbyParked) else { return false }
+                homeWaitRequested = true
+                goHomeAt = ProcessInfo.processInfo.systemUptime
+                return true
+            }
+            guard shouldGo else { return false }
+            let sent = connection.stopMirror()
+            onLog(sent
+                ? CWL("[回家] 待命画面下按 BACK，已发停止投屏通知（control 0），等仪表回原生主界面…")
+                : CWL("[回家] 待命画面下按 BACK，未发过开始投屏通知、跳过 control 0，等会话结束…"))
+            return true
+        }
+
         /// 待命画面恢复：收到 SET、switchFront 或用户点“直接开始投屏”时调用，切回 live 视频。
         /// control 1 只在还没发过时补发（开局待命 defer 时；待命画面入口已补发过一次的
         /// 不再重复）。无论 control 1 发没发，从待命画面切回 live 都强制下一帧为关键帧——
         /// 待命画面是 IDR-only 的静态帧，live 第一帧若是 P 帧会拿待命画面当参考帧解出重影。
         func beginCasting() {
-            let (needsMirrorStart, wasCard) = lock.withLock { () -> (Bool, Bool) in
+            let (needsMirrorStart, wasCard, _) = lock.withLock { () -> (Bool, Bool, Bool) in
                 standbyReleased = true
                 let restart = mirrorStopped || mirrorDeferred
                 // 待命画面（开局待命 standbyParked / `*` 停放 softParked）也是要清的状态：
                 // 只清 softParked 会让待命画面循环继续跑，live 永远回不来。
                 let wasCard = softParked || standbyParked
+                // 回家访问恢复：清 homeWaiting/homeWaitRequested——此后会话死了不再走回家访问回退；
+                // homeReleased 让 home-wait 循环放行进 live。
+                let wasHomeWait = homeWaiting
+                if wasHomeWait {
+                    homeWaiting = false
+                    homeReleased = true
+                    homeWaitRequested = false
+                }
                 softParked = false
                 mirrorStopped = false
                 mirrorDeferred = false
-                if restart || wasCard { forceKeyframeOnce = true }
+                if restart || wasCard || wasHomeWait { forceKeyframeOnce = true }
                 if wasCard { cardPictureSent = false }
-                return (restart, wasCard)
+                return (restart, wasCard, wasHomeWait)
             }
             if wasCard { onLog(CWL("待命画面：收到恢复，切回 live CarPlay 视频")) }
+            // 回家访问的恢复判定日志由 home-wait 循环记（拉帧次数/时长），这里只做状态切换。
             guard needsMirrorStart else { return }
             do {
                 try connection.restartMirror()
@@ -284,6 +365,57 @@ final class ZeehoOutput {
                 try connection.restartMirror()
             } catch {
                 onLog(CWL("待命画面：补发开始投屏通知失败：{1}", [String(describing: error.localizedDescription)]))
+            }
+        }
+
+        /// 回家访问等待循环（只在会话输出线程上跑）：握手已完成，不推视频；
+        /// 轮询视频通道等拉帧，检测到持续拉帧就 beginCasting() 切回 live 并正常返回；
+        /// 会话死了（仪表约 11 秒掐断）就抛错，调用方走 onHomeWaitFailure 重连。
+        /// SET 信号判定（报告 §2.5）：原生 SET 不发按键帧，靠视频拉帧 0x72 / 重复媒体启动
+        /// 0x70 判断；单次可读事件不算（构建 38 待命时出现过一次未确认的视频通道可读事件），
+        /// 必须持续拉帧（≥3 次、首尾跨 ≥0.2 秒、2 秒窗口内），或 0x70 重发后有拉帧跟进，
+        /// 才判定用户按了 SET。两条都要求真的有拉帧——单次事件、单个 0x70 都不会误恢复。
+        private func homeWaitLoop() throws {
+            let loopStartedAt = ProcessInfo.processInfo.systemUptime
+            var firstPullAt: Double?
+            var lastPullAt = -Double.infinity
+            var pullCount = 0
+            while active {
+                if lock.withLock({ homeReleased }) { return }
+                do { try connection.checkHealth() } catch { throw error }
+                let now = ProcessInfo.processInfo.systemUptime
+                // 拉帧窗口：2 秒内没凑够持续拉帧就清零，避免一次孤立事件攒着以后误触发。
+                if pullCount > 0, now - lastPullAt > 2 {
+                    pullCount = 0
+                    firstPullAt = nil
+                    lock.withLock { repeatMediaStarts = [] }
+                }
+                if connection.videoChannelHasData() {
+                    do {
+                        try connection.waitForH264Request()
+                        pullCount += 1
+                        if firstPullAt == nil {
+                            firstPullAt = now
+                            onLog(String(format: "[回家访问] 首次拉帧 0x72（进入 home-wait 后 %.1f 秒）", now - loopStartedAt))
+                        }
+                        lastPullAt = now
+                    } catch {
+                        do { try connection.checkHealth() } catch let healthError { throw healthError }
+                        onLog(CWL("[回家访问] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                        continue
+                    }
+                } else {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                // 判定：持续拉帧，或 0x70 重发后有拉帧跟进。
+                let sustained = pullCount >= 3 && (lastPullAt - (firstPullAt ?? lastPullAt) >= 0.2)
+                let mediaStartThenPull = lock.withLock { !repeatMediaStarts.isEmpty } && pullCount >= 1
+                if sustained || mediaStartThenPull {
+                    let span = lastPullAt - (firstPullAt ?? lastPullAt)
+                    onLog(String(format: "[回家访问] 持续拉帧 %d 次（%.1f 秒内），判定用户按了 SET，切回 live", pullCount, span))
+                    beginCasting()
+                    return
+                }
             }
         }
 
@@ -492,6 +624,32 @@ final class ZeehoOutput {
                         guard active, released else { return }
                         onLog(CWL("待命模式：已开始投屏"))
                     }
+                    if homeWaitMode {
+                        // 回家访问：握手和媒体协商已通过。control 1 故意不发（defer）、
+                        // 不推视频、不发待命画面——仪表只会把这个会话当成“已连接、未投屏”，
+                        // 约 11 秒掐断，死后由 onHomeWaitFailure 重连，无限循环。
+                        // 用户在原生主界面按 SET → 仪表启动投屏活动、开始拉帧（0x72）
+                        // 或重发媒体启动（0x70），循环检测到持续拉帧就 beginCasting() 切回 live。
+                        report(CWL("回家访问：已连接，等仪表按 SET 回 CarPlay"))
+                        onHomeWait?(true)
+                        lock.withLock {
+                            homeWaiting = true
+                            homeWaitLoopStartedAt = ProcessInfo.processInfo.systemUptime
+                            repeatMediaStarts = []
+                        }
+                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（不推视频、不发 control 1），等原生主界面按 SET"))
+                        do {
+                            try homeWaitLoop()
+                        } catch {
+                            lock.withLock { homeWaiting = false; homeWaitLoopStartedAt = nil }
+                            onHomeWait?(false)
+                            throw error
+                        }
+                        lock.withLock { homeWaiting = false; homeWaitLoopStartedAt = nil }
+                        onHomeWait?(false)
+                        guard active, lock.withLock({ homeReleased }) else { return }
+                        onLog(CWL("[回家访问] 已恢复投屏"))
+                    }
                     if isRelaying, sourceSize != size {
                         lock.withLock { usesRelay = false }
                         onLog("直传尺寸 \(sourceSize) 与仪表 \(size) 不同，本次改用兼容转码")
@@ -520,6 +678,15 @@ final class ZeehoOutput {
                                     wasParked = true
                                     cardSince = ProcessInfo.processInfo.systemUptime
                                     cardMarkersFired = []
+                                }
+                                // 回家 fallback：control 0 已发 5 秒，会话仍在（仪表没按预期关会话，
+                                // 可能卡住了）——主动断开进握手循环，不卡在待命画面上。
+                                // 抛出的错由外层 catch 接住，homeWaitRequested 已置位，
+                                // 会走 onHomeWaitFailure（不是待命重连）。
+                                if lock.withLock({ homeWaitRequested }),
+                                   ProcessInfo.processInfo.systemUptime - lock.withLock({ goHomeAt }) > 5 {
+                                    onLog(CWL("[回家] control 0 已发 5 秒，会话仍在，主动断开进握手循环"))
+                                    throw TailingError.closed
                                 }
                                 logCardSurvivalMarkers(since: cardSince, fired: &cardMarkersFired)
                                 try pumpStandbyCard(size: size)
@@ -568,12 +735,22 @@ final class ZeehoOutput {
                     // 待命画面下会话死了：通知界面层走 onZeehoStandbyFailure 回退链
                     //（`*` 后待命重连、重连 3 次失败才回空闲监听探针），而不是静默收尾；
                     // 其它情况只记日志（行为不变）。
+                    // 回家访问下会话死是设计内的循环（仪表约 11 秒掐断就重连）：不记成“失败”，
+                    // 只记一行握手循环标记，走 onHomeWaitFailure 无限重连。
                     let diedWhileParked = lock.withLock { softParked }
+                    let diedWhileGoingHome = lock.withLock { homeWaitRequested }
                     if active {
-                        onLog(CWL("极核输出失败：{1}", [String(describing: error.localizedDescription)]))
-                        report(CWL("极核连接失败：{1}", [String(describing: error.localizedDescription)]))
+                        if diedWhileGoingHome {
+                            onLog(CWL("[回家访问] 会话已关闭（仪表掐断），重连握手中…"))
+                            report(CWL("回家访问：握手循环维持中，等仪表按 SET 回 CarPlay"))
+                        } else {
+                            onLog(CWL("极核输出失败：{1}", [String(describing: error.localizedDescription)]))
+                            report(CWL("极核连接失败：{1}", [String(describing: error.localizedDescription)]))
+                        }
                     }
-                    if diedWhileParked {
+                    if diedWhileGoingHome {
+                        onHomeWaitFailure?(CWL("[回家访问] 会话已关闭，正在重连握手…"))
+                    } else if diedWhileParked {
                         onStandbyFailure?(CWL("[* 退出] 停放时仪表连接已断开，回到空闲监听"))
                     }
                 }

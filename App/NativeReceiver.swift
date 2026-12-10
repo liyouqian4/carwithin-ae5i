@@ -76,6 +76,12 @@ final class NativeReceiver {
     var onZeehoStandby: ((Bool) -> Void)?
     /// 待命模式下会话中途断开（仪表断开等）：调用方回到空闲状态并提示。
     var onZeehoStandbyFailure: ((String) -> Void)?
+    /// 待命画面下按 BACK = 回家：主线程回调，ReceiverViewController 接上后进回家访问模式。
+    var onGoHomeRequested: (() -> Void)?
+    /// 回家访问状态变化（主线程回调）：true = 已连接、握手循环维持中；false = 已回投屏或已退出回家访问。
+    var onZeehoHomeWait: ((Bool) -> Void)?
+    /// 回家访问模式下会话断开（仪表约 11 秒掐断）：调用方无限重连握手，直到回投屏或看门狗停。
+    var onZeehoHomeWaitFailure: ((String) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
     var onLog: ((String) -> Void)?
@@ -121,6 +127,13 @@ final class NativeReceiver {
                     },
                     onStandbyFailure: { [weak self] message in
                         DispatchQueue.main.async { self?.onZeehoStandbyFailure?(message) }
+                    },
+                    homeWaitMode: configuration.zeehoHomeWaitMode,
+                    onHomeWait: { [weak self] waiting in
+                        DispatchQueue.main.async { self?.onZeehoHomeWait?(waiting) }
+                    },
+                    onHomeWaitFailure: { [weak self] message in
+                        DispatchQueue.main.async { self?.onZeehoHomeWaitFailure?(message) }
                     })
             }
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }
@@ -225,6 +238,26 @@ final class NativeReceiver {
             log(CWL("[* 退出] 仪表按 SET（切回前台），重新开始投屏"))
             zeeho.beginCasting()
             // 不 return：继续走翻译器发 CarPlay 主页（作者 App 同款行为）。
+        }
+        // 待命画面下按 BACK = 回家：发 control 0 回原生主界面，进回家访问模式。
+        // 投屏态 BACK 仍是 CarPlay 返回键（下面走翻译器），不动。
+        // 0x10350 1044 与 0x20 0x0414 是同一按压的两路帧：两路都拦截，goHome() 内有锁，
+        // 只执行一次；第二路到时直接返回 false，不重复发 control 0、不重复回调界面层。
+        if zeeho.isStandbyWaiting || zeeho.isSoftParked {
+            if case .pxcButton(let code, let type) = event, code == 1044, type != 0 {
+                log(CWL("[回家] 待命画面下按 BACK，回原生主界面"))
+                if zeeho.goHome() {
+                    DispatchQueue.main.async { [weak self] in self?.onGoHomeRequested?() }
+                }
+                return
+            }
+            if case .systemKey(let value) = event, value == 0x0414 {
+                log(CWL("[回家] 待命画面下按 BACK（0x20 通道），回原生主界面"))
+                if zeeho.goHome() {
+                    DispatchQueue.main.async { [weak self] in self?.onGoHomeRequested?() }
+                }
+                return
+            }
         }
         // 待命画面显示时，上下键没有可翻的界面：记日志，不转发成 CarPlay 上下曲，
         // 免得在待命画面上按上下键时后台乱切歌。
