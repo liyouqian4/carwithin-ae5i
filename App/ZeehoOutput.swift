@@ -191,6 +191,19 @@ final class ZeehoOutput {
         /// 因此活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
         private var lastProbeSendAt = -Double.infinity
         private var probeFramesSent = 0
+        /// 探针读失败日志节流（只在会话输出线程上读写）：同类失败 1 秒内只记一行，
+        /// 防止视频通道 EOF 后循环空转刷日志（构建 43 实测：1 秒 5092 行，冲掉了整段测试记录）。
+        private var lastProbeErrorLogAt = -Double.infinity
+
+        /// 视频通道读/写失败里哪些是“会话已死”：.closed 本身，或包在 .channel 里面的
+        /// .closed。checkHealth 查不出来——它只看连接级 closed/failure 标志，视频通道
+        /// 单独 EOF 不会置位；但 EOF 的 socket 用 poll 查永远“可读”，不把它当致命错抛出去，
+        /// 循环就会空转刷日志。超时（5 秒没拉帧）不是致命错：会话可能只是安静，要继续等。
+        private static func isSessionClosed(_ error: Error) -> Bool {
+            if case TailingError.closed = error { return true }
+            if case TailingError.channel(_, let inner) = error { return isSessionClosed(inner) }
+            return false
+        }
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
              frameRate: ZeehoFrameRate,
@@ -421,8 +434,12 @@ final class ZeehoOutput {
                             onLog(String(format: "[探针] 拉帧持续中：已收 %d 次，回应 %d 帧", pullCount, probeFramesSent))
                         }
                     } catch {
+                        // 会话已死（视频通道 EOF）必须抛出去走重连：checkHealth 查不出来，
+                        // 不抛就会空转刷日志（构建 43 实测：1 秒 5092 行）。
+                        if Self.isSessionClosed(error) { throw error }
                         do { try connection.checkHealth() } catch let healthError { throw healthError }
                         onLog(CWL("[回家访问] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                        Thread.sleep(forTimeInterval: 0.5)
                         continue
                     }
                 } else {
@@ -441,16 +458,22 @@ final class ZeehoOutput {
         /// 路 C 探针：回应一次 0x72 拉帧推一帧待命画面（复用待命卡编码，IDR-only）。
         /// 只消费一个拉帧请求（1:1 应答，拉帧是 ack 驱动）；≤5 FPS 节流——节流中不消费，
         /// 请求留在 socket 里等下一轮，避免读了请求却不给帧、把仪表晾在那。
-        /// 返回消费的拉帧数（0 = 节流中没消费，1 = 消费了一个）。只在会话已死时抛错；
-        /// 其它读写失败只记日志、不掐会话。
+        /// 返回消费的拉帧数（0 = 节流中没消费，1 = 消费了一个）。会话已死（视频通道
+        /// EOF/.closed）时抛错——checkHealth 查不出视频通道单独 EOF，不抛就会空转刷日志；
+        /// 其它读写失败（超时等）只记日志（1 秒内一行）、睡 0.5 秒再回，不掐会话。
         private func pumpProbeFrame(size: InstrumentFrameSize) throws -> Int {
             let now = ProcessInfo.processInfo.systemUptime
             guard now - lastProbeSendAt >= 0.2 else { Thread.sleep(forTimeInterval: 0.05); return 0 }
             do {
                 try connection.waitForH264Request()
             } catch {
+                if Self.isSessionClosed(error) { throw error }
                 do { try connection.checkHealth() } catch let healthError { throw healthError }
-                onLog(CWL("[探针] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                if now - lastProbeErrorLogAt >= 1 {
+                    lastProbeErrorLogAt = now
+                    onLog(CWL("[探针] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                }
+                Thread.sleep(forTimeInterval: 0.5)
                 return 0
             }
             guard let card = standbyCardBuffer(size: size) else { Thread.sleep(forTimeInterval: 0.05); return 1 }
@@ -465,8 +488,12 @@ final class ZeehoOutput {
                     try connection.sendH264(result.data)
                     sent = true
                 } catch {
+                    if Self.isSessionClosed(error) { throw error }
                     do { try connection.checkHealth() } catch let healthError { throw healthError }
-                    onLog(CWL("[探针] 发送失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                    if now - lastProbeErrorLogAt >= 1 {
+                        lastProbeErrorLogAt = now
+                        onLog(CWL("[探针] 发送失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                    }
                 }
                 break
             }
@@ -497,6 +524,9 @@ final class ZeehoOutput {
                     try connection.waitForH264Request()
                     pulls += 1
                 } catch {
+                    // 视频通道 EOF 必须抛出去：checkHealth 查不出来，break 后外层循环
+                    // 会立刻重调这里空转刷日志（构建 43 的探针就是这么刷的）。
+                    if Self.isSessionClosed(error) { throw error }
                     do { try connection.checkHealth() } catch let healthError { throw healthError }
                     onLog(CWL("[诊断] 待命画面：拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
                     break
