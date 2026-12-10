@@ -186,6 +186,11 @@ final class ZeehoOutput {
         private var cachedStandbyCard: CVPixelBuffer?
         private var lastCardSendAt = -Double.infinity
         private var cardPictureSent = false
+        /// 路 C 探针（只在会话输出线程上读写）：home-wait 里回应 0x72 拉帧推一帧待命画面
+        /// 的节流时间戳与已发帧数。构建 43 探路用：验证拉帧是不是 ack 驱动、会话会不会
+        /// 因此活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
+        private var lastProbeSendAt = -Double.infinity
+        private var probeFramesSent = 0
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
              frameRate: ZeehoFrameRate,
@@ -376,23 +381,25 @@ final class ZeehoOutput {
             }
         }
 
-        /// 回家访问等待循环（只在会话输出线程上跑）：握手已完成，不推视频；
-        /// 轮询视频通道等拉帧，检测到持续拉帧就 beginCasting() 切回 live 并正常返回；
-        /// 会话死了（仪表约 11 秒掐断）就抛错，调用方走 onHomeWaitFailure 重连。
-        /// SET 信号判定（报告 §2.5）：原生 SET 不发按键帧，靠视频拉帧 0x72 / 重复媒体启动
-        /// 0x70 判断；单次可读事件不算（构建 38 待命时出现过一次未确认的视频通道可读事件），
-        /// 必须持续拉帧（≥3 次、首尾跨 ≥0.2 秒、2 秒窗口内），或 0x70 重发后有拉帧跟进，
-        /// 才判定用户按了 SET。两条都要求真的有拉帧——单次事件、单个 0x70 都不会误恢复。
-        private func homeWaitLoop() throws {
+        /// 回家访问等待循环（只在会话输出线程上跑）：握手已完成，不发 control 1；
+        /// 轮询视频通道等拉帧。构建 43 路 C 探针：回应拉帧推一帧待命画面（≤5 FPS），
+        /// 验证拉帧是不是 ack 驱动（推一帧 → 仪表消费 → 再拉一帧）、会话会不会因此
+        /// 活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
+        /// 探路期间不以“持续拉帧”恢复——拉帧是我们自己喂出来的，恢复会发 control 1
+        /// 把设置页用户拉走；只认重复 0x70 后有拉帧跟进（0x70 是仪表重跑 Mirror::start
+        /// 才发的，我们喂帧不会触发）。会话死了（仪表掐断）就抛错，调用方走
+        /// onHomeWaitFailure 重连。
+        private func homeWaitLoop(size: InstrumentFrameSize) throws {
             let loopStartedAt = ProcessInfo.processInfo.systemUptime
             var firstPullAt: Double?
             var lastPullAt = -Double.infinity
             var pullCount = 0
+            var lastProbeLogCount = 0
             while active {
                 if lock.withLock({ homeReleased }) { return }
                 do { try connection.checkHealth() } catch { throw error }
                 let now = ProcessInfo.processInfo.systemUptime
-                // 拉帧窗口：2 秒内没凑够持续拉帧就清零，避免一次孤立事件攒着以后误触发。
+                // 拉帧窗口：2 秒内没新拉帧就清零，避免一次孤立事件攒着以后误触发。
                 if pullCount > 0, now - lastPullAt > 2 {
                     pullCount = 0
                     firstPullAt = nil
@@ -400,13 +407,19 @@ final class ZeehoOutput {
                 }
                 if connection.videoChannelHasData() {
                     do {
-                        try connection.waitForH264Request()
-                        pullCount += 1
+                        let consumed = try pumpProbeFrame(size: size)
+                        guard consumed > 0 else { continue }
+                        pullCount += consumed
                         if firstPullAt == nil {
                             firstPullAt = now
                             onLog(String(format: "[回家访问] 首次拉帧 0x72（进入 home-wait 后 %.1f 秒）", now - loopStartedAt))
                         }
                         lastPullAt = now
+                        // 每 10 次拉帧记一次，确认续拉在跑、会话还活着。
+                        if pullCount - lastProbeLogCount >= 10 {
+                            lastProbeLogCount = pullCount
+                            onLog(String(format: "[探针] 拉帧持续中：已收 %d 次，回应 %d 帧", pullCount, probeFramesSent))
+                        }
                     } catch {
                         do { try connection.checkHealth() } catch let healthError { throw healthError }
                         onLog(CWL("[回家访问] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
@@ -415,16 +428,55 @@ final class ZeehoOutput {
                 } else {
                     Thread.sleep(forTimeInterval: 0.05)
                 }
-                // 判定：持续拉帧，或 0x70 重发后有拉帧跟进。
-                let sustained = pullCount >= 3 && (lastPullAt - (firstPullAt ?? lastPullAt) >= 0.2)
+                // 判定（探路版）：只认重复 0x70 后有拉帧跟进；持续拉帧不再触发恢复。
                 let mediaStartThenPull = lock.withLock { !repeatMediaStarts.isEmpty } && pullCount >= 1
-                if sustained || mediaStartThenPull {
-                    let span = lastPullAt - (firstPullAt ?? lastPullAt)
-                    onLog(String(format: "[回家访问] 持续拉帧 %d 次（%.1f 秒内），判定用户按了 SET，切回 live", pullCount, span))
+                if mediaStartThenPull {
+                    onLog(CWL("[回家访问] 重复 0x70 后有拉帧跟进，判定用户按了 SET，切回 live"))
                     beginCasting()
                     return
                 }
             }
+        }
+
+        /// 路 C 探针：回应一次 0x72 拉帧推一帧待命画面（复用待命卡编码，IDR-only）。
+        /// 只消费一个拉帧请求（1:1 应答，拉帧是 ack 驱动）；≤5 FPS 节流——节流中不消费，
+        /// 请求留在 socket 里等下一轮，避免读了请求却不给帧、把仪表晾在那。
+        /// 返回消费的拉帧数（0 = 节流中没消费，1 = 消费了一个）。只在会话已死时抛错；
+        /// 其它读写失败只记日志、不掐会话。
+        private func pumpProbeFrame(size: InstrumentFrameSize) throws -> Int {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastProbeSendAt >= 0.2 else { Thread.sleep(forTimeInterval: 0.05); return 0 }
+            do {
+                try connection.waitForH264Request()
+            } catch {
+                do { try connection.checkHealth() } catch let healthError { throw healthError }
+                onLog(CWL("[探针] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                return 0
+            }
+            guard let card = standbyCardBuffer(size: size) else { Thread.sleep(forTimeInterval: 0.05); return 1 }
+            var sent = false
+            for _ in 0..<10 where active {
+                let result = queue.sync { () -> H264EncodedFrame? in
+                    guard active else { return nil }
+                    return encode(card, size: size, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)
+                }
+                guard let result else { Thread.sleep(forTimeInterval: 0.05); continue }
+                do {
+                    try connection.sendH264(result.data)
+                    sent = true
+                } catch {
+                    do { try connection.checkHealth() } catch let healthError { throw healthError }
+                    onLog(CWL("[探针] 发送失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                }
+                break
+            }
+            guard sent else { return 1 }
+            lastProbeSendAt = ProcessInfo.processInfo.systemUptime
+            probeFramesSent += 1
+            if probeFramesSent == 1 {
+                onLog("[探针] 回应拉帧，推一帧待命画面（home-wait 探路）")
+            }
+            return 1
         }
 
         /// 待命画面保活：按 5 FPS 的节奏推静态卡，一次调用只做一小片工作（由两个待命循环反复调）。
@@ -633,11 +685,12 @@ final class ZeehoOutput {
                         onLog(CWL("待命模式：已开始投屏"))
                     }
                     if homeWaitMode {
-                        // 回家访问：握手和媒体协商已通过。control 1 故意不发（defer）、
-                        // 不推视频、不发待命画面——仪表只会把这个会话当成“已连接、未投屏”，
-                        // 约 11 秒掐断，死后由 onHomeWaitFailure 重连，无限循环。
-                        // 用户在原生主界面按 SET → 仪表启动投屏活动、开始拉帧（0x72）
-                        // 或重发媒体启动（0x70），循环检测到持续拉帧就 beginCasting() 切回 live。
+                        // 回家访问：握手和媒体协商已通过。control 1 故意不发（defer）。
+                        // 构建 43 路 C 探针：回应拉帧推一帧待命画面（≤5 FPS）——仪表每轮
+                        // 自己发 0x10+0x70 启动镜像、只发一次 0x72 探针（报告 set-return-mechanism.md），
+                        // 拉帧疑似 ack 驱动：推一帧 → 仪表消费 → 再拉一帧。探针验证三件事：
+                        // 拉帧会不会续上、会话会不会活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
+                        // 探路期间不以持续拉帧恢复（拉帧是我们喂出来的），只认重复 0x70。
                         report(CWL("回家访问：已连接，等仪表按 SET 回 CarPlay"))
                         onHomeWait?(true)
                         lock.withLock {
@@ -645,9 +698,9 @@ final class ZeehoOutput {
                             homeWaitLoopStartedAt = ProcessInfo.processInfo.systemUptime
                             repeatMediaStarts = []
                         }
-                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（不推视频、不发 control 1），等原生主界面按 SET"))
+                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（探针回应拉帧、不发 control 1），等原生主界面按 SET"))
                         do {
-                            try homeWaitLoop()
+                            try homeWaitLoop(size: size)
                         } catch {
                             lock.withLock { homeWaiting = false; homeWaitLoopStartedAt = nil }
                             onHomeWait?(false)
