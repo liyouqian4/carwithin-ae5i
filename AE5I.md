@@ -879,6 +879,16 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
   返回 0），其它失败（超时等）记日志节流（1 秒一行）+ 睡 0.5 秒；`homeWaitLoop` 的读失败 catch
   同样先判 closed → 抛；`pumpStandbyCard` 的拉帧消费 catch 同样先判 closed → 抛（同款隐患）。
   超时不是致命错：会话可能只是安静（没拉帧），要继续等，仪表约 11 秒掐断后自然重连。
+
+### 构建 45：画中画默认改为关闭（2026-12-09 23:xx）
+
+- 用户每次新版都卸载重装（UserDefaults 全清），所以默认值就是实际值；之前默认是“离开 App 时”
+  （timing 1），每次重装都要手动关。
+- 改动（`App/ReceiverViewController.swift` 一处）：`pictureInPictureEnabled` 的默认值 `true` → `false`，
+  新安装时 `pictureInPictureTiming` 回落为 0（关闭），自动画中画不再开；手动点 App 里的“画中画”
+  按钮仍可用，设置里也可再改回“离开 App 时”/“出画面后立即”。
+- 老版本已存过 `pictureInPictureEnabled=true` 的仍走迁移（timing 1），不强制改；但用户每次都卸载，
+  所以实际每次都是新默认值。
 - 待问朋友：这次在原生主界面到底按 SET 了没有、仪表当时显示什么。若没按，下次按了再看；
   若按了没反应，`0x72`/`0x70` 这条路可能不对，需换思路。
 - 另：7 轮循环里设置页没被拉走；直播时有两次 VideoToolbox 解码失败（-12903、-12911），

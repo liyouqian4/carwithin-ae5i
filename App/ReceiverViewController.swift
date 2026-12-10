@@ -1843,7 +1843,9 @@ extension ReceiverViewController {
         passwordField.isSecureTextEntry = true
         passwordField.textContentType = .password
         ipField.keyboardType = .decimalPad
-        let legacyPiPEnabled = defaults.object(forKey: "pictureInPictureEnabled") as? Bool ?? true
+        // 画中画默认：关闭（构建 45 起）。用户每次新版都卸载重装，默认值就是实际值；
+        // 老版本已存过 pictureInPictureEnabled=true 的仍走迁移（timing 1），不强制改。
+        let legacyPiPEnabled = defaults.object(forKey: "pictureInPictureEnabled") as? Bool ?? false
         pictureInPictureTiming.selectedSegmentIndex = defaults.object(forKey: "pictureInPictureTiming") as? Int ?? (legacyPiPEnabled ? 1 : 0)
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
         keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
