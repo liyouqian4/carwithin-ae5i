@@ -1865,7 +1865,10 @@ extension ReceiverViewController {
         driveControl.addTarget(self, action: #selector(driveChanged), for: .valueChanged)
         let savedWidth = defaults.object(forKey: "widthPhysicalMM") as? Int ?? CarPlayInfo.defaultWidthPhysicalMM
         iconSizeControl.selectedSegmentIndex = ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == savedWidth } ?? 1
-        carButtonSwitch.isOn = defaults.object(forKey: "carButton") as? Bool ?? true
+        // 车辆按钮默认：关闭（构建 48 起）。主屏顶层按 BACK 会触发车辆按钮（requestUI）
+        // 把手机 App 拉到前台；骑车时手机在口袋里，这个按钮只有坏处。用户每次新版都
+        // 卸载重装，默认值就是实际值；老版本已存过 carButton=true 的仍显示，不强制改。
+        carButtonSwitch.isOn = defaults.object(forKey: "carButton") as? Bool ?? false
         let displayControls: [UIControl] = [iconSizeControl, carButtonSwitch]
         displayControls.forEach { $0.addTarget(self, action: #selector(displaySettingChanged), for: .valueChanged) }
         appearanceControl.selectedSegmentIndex = defaults.integer(forKey: "carPlayAppearance")

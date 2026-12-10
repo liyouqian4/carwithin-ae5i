@@ -1004,9 +1004,18 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
      `lastHomeWaitRoundStartedAt`（修构建 46 的退避 bug：原来只在进入 home-wait 时刷新，
      没进来的轮次拿旧时间戳算“活了约 10 秒”，退避全程零次生效）。
 - 探针仍关（`homeWaitProbeEnabled = false`），干净测试。
-- 待朋友实测（重测前先给仪表断电重启，构建 46 后仪表 PXC 疑似卡住）：投屏 → `*` 待命 →
-  BACK 回原生主界面 → 看屏上是二维码还是“按 SET 进入投屏界面”、会话活过 11 秒了吗 →
-  调设置 → 按 SET 能不能回 live。导出诊断日志确认。
+- 实测（2026-12-10 05:35–05:37，日志 `CarWithin-diagnostics-8a3693ec.txt`，499 行）——**长按 BACK 路线走通，home-wait 就此退役**：朋友没走 `*` 待命 → BACK 这套，改用直播 CarPlay 时**长按 BACK** 退原生、调设置、按 SET 回 CarPlay，全程走通。会话 05:35:29–05:37:03 连续存活约 94 秒，直播约 22–23 FPS、内存 29–41 MB；全程未发 control 0、无 home-wait、无重连、无 11 秒掐断。机制对照：NinebotDash 日志 + 视频已证实，长按 BACK 是仪表原生退回主界面（短按 BACK 才是转发给手机的 CarPlay 内返回），手机侧不发 control 0，会话活着、视频继续推，SET 一按就回来——和 NinebotDash 主题↔原生切换同一套。注意：本次是全新会话（control 1 本就在 0x20000 发），构建 47 的 home-wait control 1 时机问题**未验证、也不再需要验证**。附带：短按 BACK 仍反复触发 CarPlay 车辆按钮拉起手机设置（05:35:45–05:36:53 多次 requestUI），已知行为未改；App 切后台时 VideoToolbox -12903 解码失败三次，均自动关键帧恢复（80–1000 ms）。
+
+### 构建 48：车辆按钮默认关闭，`*` 短按改接听/挂断（2026-12-10 05:46–05:56，用户点头）
+
+- 背景：构建 47 实测（日志 `CarWithin-diagnostics-8a3693ec.txt`）里短按 BACK 九次触发 requestUI，把手机 App 拉到前台打开设置页。原因：BACK 映射本身没错（`.back`），但 CarPlay 主屏顶层按 BACK 会激活车辆按钮（OEM 图标，`enhancedRequestCarUI`），iOS 发 requestUI，`onCarUIRequested` 拉起设置页。骑车时手机在口袋里，这个按钮只有坏处（还会引起 VideoToolbox -12903 解码失败、关键帧恢复）。另：长按 BACK 回原生已实测走通，`*` 短按的退出投屏（待命画面）不再需要；用户先说短按改 Siri，后发截图定稿为短按接听/挂断、双击播放/暂停、长按 Siri（骑车时手机在口袋里，短按接听/挂断最实用）。
+- 改动（4 处）：
+  1. `App/ReceiverViewController.swift`：`carButtonSwitch.isOn` 默认 `true` → `false`（附注释）。新装默认不显示车辆按钮，`config.oemIconPNG` 为空，CarPlay 主屏上没有这个按钮，BACK 触发不了 requestUI。老版本已存过 `carButton=true` 的仍显示，不强制改；设置 → 车辆 → 显示车辆按钮可随时再打开，下次启动 CarPlay 生效。
+  2. `App/ZeehoKeyTranslator.swift`：`*` 短按默认 `.exitCasting` → `.hookSwitch`（附注释，含字段注释与文件头注释）。短按改成接听/挂断电话（走电话 HID，`media.pressHID`）；双击仍是播放/暂停，长按仍是 Siri。点按后等 280ms 双击窗口再发接听/挂断，按住 450ms 直接出 Siri。老版本已存过键位映射的不受影响（每次卸载重装默认值就是实际值）。待命画面本身不动（App 内待命开关仍可进），只是 `*` 不再是进入待命的键。
+  3. `App/CarPlayControls.swift`：`exitCasting` 的注释去掉“`*` 短按”说法（已不是短按默认），纯注释改动。
+  4. 扫掉残留注释（纯注释，无行为变化）：`App/ZeehoKeyTranslator.swift` 的 init 参数注释与 `handleCustomLeftButton` 注释还写着“短按退出投屏”；`App/NativeReceiver.swift` 的 `onExitCastingRequested` 注释与 `press()` 拦截注释同理。`exitCasting` 本身保留（设置里仍可选），待命画面与 home-wait 也不删（App 内待命开关仍可进）——构建 48 只改默认，不动结构。
+- 待朋友实测：装构建 48，进 CarPlay，短按 BACK 应只做 CarPlay 内返回，不再拉起手机设置页；短按 `*` 应接听/挂断电话（来电时接听，通话中挂断），长按 `*` 仍唤醒 Siri。
+- 状态：本地已改，未推——2026-12-10 05:47 推送审批被用户拒绝，构建 48 尚未进仓库、CI 未跑。
 
 ### 待确认（需真机验证）
 

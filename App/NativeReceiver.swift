@@ -70,7 +70,7 @@ final class NativeReceiver {
         onControl: { [weak self] control in self?.press(control) },
         log: { [weak self] in self?.log($0) })
     var onZeehoState: ((String) -> Void)?
-    /// `*` 短按 = 退出投屏：主线程回调，ReceiverViewController 接上后走“软退出到空闲监听”。
+    /// 退出投屏：主线程回调，ReceiverViewController 接上后走“软退出到空闲监听”。
     var onExitCastingRequested: (() -> Void)?
     /// 待命模式状态变化（主线程回调）：true = 已连接、等 SET；false = 已开始投屏或已退出待命。
     var onZeehoStandby: ((Bool) -> Void)?
@@ -309,7 +309,7 @@ final class NativeReceiver {
         }
     }
     func press(_ control: CarPlayControl) {
-        // `*` 短按 = 退出投屏：会话动作，不发给 CarPlay；不在 activeMedia 守卫后面——
+        // 退出投屏：会话动作，不发给 CarPlay；不在 activeMedia 守卫后面——
         // 退出本身就是要停掉会话，媒体会话异常时也要能退。真正的状态切换
         //（软退出到空闲监听）由 ReceiverViewController 的 onExitCastingRequested 接手。
         if control == .exitCasting {

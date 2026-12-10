@@ -20,10 +20,11 @@ import Foundation
 /// 下面的松开路径按安卓逻辑处理，收到即生效。
 /// - 上/下键：每条按下帧发一次动作；按住不放时 App 自己连发（400ms 后开始，
 ///   每 150ms 一次，最多 30 次，松开即停），可以快速翻页。
-/// - `*` 键：短按/双击/长按靠松开帧区分——按下后 450ms 还按着就发长按（默认 Siri），
+/// - `*` 键：短按/双击/长按靠松开帧区分——按下后 450ms 还按着就发长按（Siri），
 ///   450ms 内松开是点按（配了双击就等 280ms 看第二按）。按住 450ms 出 Siri，
-///   点一下仍是退出投屏。依赖松开帧；固件不发松开帧时，点按不发短按、按住 450ms 发长按。
-/// - `*` 短按默认是退出投屏（`.exitCasting`）；长按是 Siri（`.siri`），双击是播放/暂停。
+///   点一下是接听/挂断电话（构建 48 起短按改成接听/挂断，退出投屏已由长按 BACK 接管）。
+///   依赖松开帧；固件不发松开帧时，点按不发短按、按住 450ms 发长按。
+/// - `*` 短按默认是接听/挂断（`.hookSwitch`）；长按是 Siri（`.siri`），双击是播放/暂停。
 enum ZeehoKeyEvent {
     /// PXC 控制通道 0x10350：type 0 = 松开，1 或 2 = 按下（两者等同处理）。
     case pxcButton(code: Int, type: Int)
@@ -37,7 +38,8 @@ enum ZeehoKeyEvent {
 /// `nil` = 无动作（安卓的 NONE，以及 iOS 上没有对应项的 OPEN_APP_MARKET / TOGGLE_ULTRA_CLUSTER）。
 struct ZeehoKeyMapConfig: Codable, Equatable {
     /// `*` 键短按。安卓默认 OPEN_APP_MARKET（应用内市场，iOS 无对应项）；
-    /// fork 默认改为退出投屏（`.exitCasting`，大退回仪表原生界面）。
+    /// fork 原先默认退出投屏（`.exitCasting`）；构建 48 起改为接听/挂断（`.hookSwitch`）——
+    /// 长按 BACK 已能回原生，`*` 退出不再需要；骑车时手机在口袋里，短按接听/挂断最实用。
     var customShort: CarPlayControl?
     /// `*` 键双击。默认 PLAY_PAUSE。
     var customDouble: CarPlayControl?
@@ -53,7 +55,7 @@ struct ZeehoKeyMapConfig: Codable, Equatable {
     var backAction: CarPlayControl?
 
     static let `default` = ZeehoKeyMapConfig(
-        customShort: .exitCasting, customDouble: .playPause, customLong: .siri,
+        customShort: .hookSwitch, customDouble: .playPause, customLong: .siri,
         upAction: .knobPrevious, downAction: .knobNext,
         setAction: .select, backAction: .back)
 
@@ -129,7 +131,7 @@ final class ZeehoKeyTranslator {
     private var lastEchoAt: Date?
 
     /// - Parameters:
-    ///   - keyMap: 映射配置，默认用安卓的默认值（`*` 短按退出投屏，见 `ZeehoKeyMapConfig.default`）。
+    ///   - keyMap: 映射配置，默认 `ZeehoKeyMapConfig.default`（`*` 短按接听/挂断）。
     ///   - onControl: 翻译出的动作，调用方直接转给 `NativeReceiver.press()`。
     ///   - log: 诊断日志（未知键、回声抑制等），建议接到现有的 onLog。
     init(keyMap: ZeehoKeyMapConfig = .load(),
@@ -219,9 +221,9 @@ final class ZeehoKeyTranslator {
     /// 不再靠 280ms 超时先发短按：
     /// - 按下后 450ms 还按着 → 长按动作触发（默认 Siri），松开时不再发短按；
     /// - 450ms 内松开 → 点按：配了双击就等 280ms 看有没有第二按（有则双击，无则短按），
-    ///   没配双击就松开即发短按（默认退出投屏）。
+    ///   没配双击就松开即发短按（默认接听/挂断）。
     /// 之前短按在 280ms 先触发、长按永远抢不到，所以长按 Siri 实际不可用；现在按住
-    /// 450ms 就出 Siri，点一下仍是退出。依赖松开帧：固件不发松开帧时，点按不会发
+    /// 450ms 就出 Siri，点一下是接听/挂断。依赖松开帧：固件不发松开帧时，点按不会发
     /// 短按、按住 450ms 会发长按（兜底）。
     private func handleCustomLeftButton(type: Int) {
         if type != 0 { // 按下
