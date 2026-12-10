@@ -126,8 +126,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var homeWaitActive = false
     /// 回家访问重连轮数：握手循环每次掐断→重连记一次（诊断用，日志里看得到）。
     private var homeWaitRounds = 0
-    /// 上一轮回家访问握手开始的时刻（uptime，handleZeehoHomeWait(true) 里刷新）：
-    /// 构建 46 防空转猛冲用——上轮活不到 2 秒就死时，等满 2 秒再起下一轮。
+    /// 上一轮回家访问握手开始的时刻（uptime，startNextHomeWaitRound 里刷新，
+    /// handleZeehoHomeWait(true) 里也刷新）：构建 47 修构建 46 的 bug——原来只在
+    /// 进入 home-wait 时刷新，没进来的轮次拿旧时间戳算“活了约 10 秒”，退避从没生效。
+    /// 构建 47 防空转猛冲用——上轮活不到 2 秒就死时，等满 2 秒再起下一轮。
     private var lastHomeWaitRoundStartedAt = -Double.infinity
     private var exitedAt: Date?
     /// 空闲监听的探测目标（进入监听时在主线程解析好：上次自动发现的仪表 IP，
@@ -1288,6 +1290,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 起下一轮回家访问握手：计数、记日志、启动接收；启动失败（Wi-Fi 掉了等）
     /// 则回空闲监听探针，探到仪表再重连。
     private func startNextHomeWaitRound(failureMessage: String) {
+        // 构建 47：每轮握手开始就刷新计时——构建 46 只在进入 home-wait 时刷新，
+        // 没进来的轮次会拿上一轮的旧时间算“活了约 10 秒”，退避从没生效过。
+        lastHomeWaitRoundStartedAt = ProcessInfo.processInfo.systemUptime
         homeWaitRounds += 1
         log(CWL("[回家访问] 第 {1} 轮重连握手…", [String(homeWaitRounds)]))
         if startReceiver(automatic: true, forceHomeWait: true) {

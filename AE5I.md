@@ -943,6 +943,70 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
 - 若 control 1 翻不动状态 4（屏上还是二维码、会话仍 11 秒死），路 P 不通，退回路 A 固件补丁
   （复位方案分析在后台继续跑）；若翻动了但按 SET 后手机收不到恢复信号，下一步按日志里出现
   的新信号接恢复触发器。
+- 编译成功 2026-12-10 01:51 PST：产物 CarWithin-AE5i-unsigned-r46-cf2c42f，2,288,239 字节
+  （约 2.18 MB），SHA-256 290389bd26c86e311a0e85baaf67a089dce06217dd073903ba61a794d1fcf744
+  （产物名/大小/SHA 用 API 的 digest 字段核对过一致）；待朋友实测。
+- 构建 46 实测（2026-12-10 04:13–04:16，日志 `CarWithin-diagnostics-c8636634.txt`，2461 行）——
+  路 P（0x10/0x70 之后补发 control 1）不通：
+  - 全程 3 个会话：会话 1（04:13:52–04:14:00，首帧后 8 秒被停）、会话 2（04:14:01–04:15:21，
+    live 23 FPS）、home-wait 第 1–22 轮（04:15:21–04:16:32）。会话 1 04:14:00“后台保持已关闭/
+    CarPlay 接收已停止”后会话 2 立即重起，原因未确认（朋友手动停/重进的可能大）。
+  - `*`→待命→SET 恢复→BACK 回家这条线本身通的：04:15:12、04:15:15、04:15:20 三次 `*` 进待命
+    画面，SET 两次切回 live，04:15:21 待命画面下 BACK 发 control 0 回原生主界面。
+  - 第 1 轮（04:15:21–32）：握手全通，04:15:22 补发 control 1（全日志仅此一次），0x72 首拉帧
+    0.0 秒到，10 秒存活日志后仪表在 04:15:32 掐断。屏上仍是二维码（用户确认），SET 入口没出。
+    结论：0x10/0x70 之后、configMirror 路上补发的 control 1 翻不动 [0x71c]→4。
+  - 第 2 轮（04:15:32，同秒死）：PXC 回连了（10922×2、0x10010、0x20000 都有），但媒体 0x10
+    再没来，死在握手里，没进 home-wait、没再发 control 1。
+  - 第 3–22 轮：仪表再没回连过 10922（全日志 10922 回连只在第 1、2 轮各 2 次），每轮手机侧
+    CarPlay 会话照常重起（新 RTSP SETUP）——这就是用户看到的“小窗口 CarPlay 一直在刷新”：
+    本地会话一遍遍重建，仪表侧 PXC 早死了。第 22 轮后朋友 04:16:32 停了 App。
+    重测前必须先给仪表断电重启（疑似第 1 轮掐断后仪表 PXC 卡住不再发起回连）。
+  - home-wait 期间零个 SET 4208 键帧、零个重复 0x70（第 1 轮初次 0x70 之后再没来过）——
+    原生 SET 本地消费、不发键帧，再次证实；恢复信号无从谈起。
+  - 退避 bug（构建 46 引入，我的错）：`lastHomeWaitRoundStartedAt` 只在进入 home-wait
+    （handleZeehoHomeWait(true)）时刷新；没进来的轮次死时用的是第 1 轮的旧时间戳，算出来
+    “活了约 10 秒”≥2 秒，于是直接重连——全日志零次“等 X 秒再重连”。修法：轮次启动时
+    （startNextHomeWaitRound）就刷新时间戳，而不是只在进入时刷新。
+  - 附带确认（非构建 46 回归）：04:14:06–11 旋钮下/上+SET 选了 CarPlay 主屏的车辆按钮，
+    04:14:15/16/17/27/28 五次 requestUI“点按了 CarWithin 车辆按钮”，手机 App 被拉到前台
+    显示设置页（用户截图 04:19）。这是 fork 固有设计（CarPlay 主屏车辆按钮 → requestUI →
+    onCarUIRequested → 拉起手机 App），BACK 键本身只是 CarPlay 内返回；04:14:13–56 的
+    aux 0x20 BACK（0x0414）是车把 BACK 按键事件。04:21 截图“正在显示 CarPlay”+“仪表连接
+    超时”是同一分裂：手机侧本地 CarPlay 会话每轮都起来，小窗口自然一直在刷新，仪表侧 PXC
+    死了——“正在显示”只代表手机，不代表仪表。
+  - 下一步（未点头）：构建 47——home-wait 里不 defer，0x20000 一到就发 control 1（原作者
+    顺序，先于 0x10），探针仍关；同时修退避计时点；重测前仪表断电重启。若 47 也翻不动，
+    路 P 彻底死，改走抓包（Surge + ZYNPG_JH，看原作者线上顺序与仪表收到 control 1 后的
+    首回包）或路 A 固件补丁（方案 B-主）。
+- 路 A 复位方案设计完成 2026-12-10 02:07（报告 work/route-a/reset-design.md，反汇编分析，未改文件未刷机）：核心纠正——方案 A 不是主方案。`showEasyConnect` 本来每次调用都重启投屏（与模块态无关）；闪退发生在它之前（`initModule` 构造 widget → `initWidget` 读残留态 6 → `activeStateChanged(6)` → 退出），所以方案 A 只能把态洗成 2、用户要按两次 SET。推荐主方案 B-主（CF.so）：`initWidget` 的 0x415dc 处把读到的 6 钳制为 0 再调 `activeStateChanged`（等长替换 + 14 字节空洞 0x350c8，未用 PLT 存根 downloadSignal），一次 SET 即进，BACK 的态 6→退出路径不受影响；不能直接 NOP 掉态 6 分支（会破坏 BACK 回家）。方案 A 字节也已定（module.so 0x1d6d0 跳 22 字节空洞 0x13c68，调 Entereasyconnect），但只作备选。框架活动启动时不调 Activate(true)（onStart/onStop 是空函数）；残留态最可能是 6（[推断]，若实际是 -3/-2 则无需任何补丁）。另纠正 OK_ENTRY_PATCH.md 一处：Activate(false) 调的是 ruleTriggerActivity(true,2)，不是 (true,1)。手机侧信号[推断]：重进后 0x72 拉帧由偶发探测变持续拉流，但阈值需备车实测。路 A 仍是备选，等构建 46 实测结果。
+
+### 构建 47：home-wait 里 0x20000 一到就发 control 1（原作者顺序），修退避计时（2026-12-10 05:03，用户点头推送）
+
+- 背景：Surge 抓包已死。朋友 04:51 实抓 58.5 秒（扫码进桌面、退出、等待、再进入，流程
+  确实走了），导出的 `2026-12-10-045100.pcap`（122,437 字节，380 个包）里一个投屏包都
+  没有——0 个包碰 192.168.0.x，0 个包在 10922/10711/10710/10930/7000 上，全是后台上网
+  流量（443 + DNS，走 Surge 隧道地址 198.18.0.1）。结论：Surge 的 Raw L3 抓包只看进 VPN
+  隧道的流量，手机↔车机走车机 Wi-Fi 直连、不进隧道；重抓也没用。三个抓包问题（control 1
+  与 0x10/0x70 的线上顺序、仪表收到 control 1 后的首回包、按 SET 瞬间的新命令）仍无答案，
+  改由构建 47 直接验证。
+- 改动（3 处，相对构建 46）：
+  1. `App/ZeehoOutput.swift`：`deferMirrorStart: standbyMode || homeWaitMode` →
+     `deferMirrorStart: standbyMode`。home-wait 会话不再 defer，0x20000 分支直接调
+     `startZeehoMirror` 发 control 1（identifier 6），先于辅通道 0x10/0x70——原作者顺序。
+     开局待命（`*` 后）仍 defer，control 1 由待命画面入口补发，不动。
+  2. `App/ZeehoOutput.swift`：home-wait 入口删掉构建 46 的 `restartMirror()` 事后补发。
+     删的依据：`TailingConnection.start()` 要等 `reverseControl != nil` 才返回，而
+     `reverseControl` 只在 0x20000 分支里置位——到入口时 control 1 一定已发过，再发就是
+     重复（作者只发一次）。`mirrorDeferred` 不动：SET 恢复时 `beginCasting()` 仍会重发
+     control 1（已验证过的恢复路径）。
+  3. `App/ReceiverViewController.swift`：`startNextHomeWaitRound` 开头刷新
+     `lastHomeWaitRoundStartedAt`（修构建 46 的退避 bug：原来只在进入 home-wait 时刷新，
+     没进来的轮次拿旧时间戳算“活了约 10 秒”，退避全程零次生效）。
+- 探针仍关（`homeWaitProbeEnabled = false`），干净测试。
+- 待朋友实测（重测前先给仪表断电重启，构建 46 后仪表 PXC 疑似卡住）：投屏 → `*` 待命 →
+  BACK 回原生主界面 → 看屏上是二维码还是“按 SET 进入投屏界面”、会话活过 11 秒了吗 →
+  调设置 → 按 SET 能不能回 live。导出诊断日志确认。
 
 ### 待确认（需真机验证）
 

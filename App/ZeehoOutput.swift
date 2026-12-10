@@ -243,11 +243,13 @@ final class ZeehoOutput {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
-            // 回家访问与开局待命一样，握手时先不发 control 1（defer）；区别在补发时机：
-            // 开局待命在恢复时补发；回家访问在握手完成后立刻补发（构建 46 路 P，见 home-wait 入口）。
+            // 构建 47：回家访问不再 defer control 1——0x20000 一到就发（原作者顺序，
+            // 先于辅通道 0x10/0x70），走 startZeehoMirror；构建 46 的事后补发
+            // （configMirror 路）没翻动 [0x71c]，所以这次改在握手时发。
+            // 开局待命仍 defer，control 1 由待命画面入口补发（ensureMirrorStarted）。
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, onKeyEvent: onKeyEvent,
-                deferMirrorStart: standbyMode || homeWaitMode, log: onLog)
+                deferMirrorStart: standbyMode, log: onLog)
             // onMediaStart 回调必须在 connection 赋值后才挂：闭包捕获 self，而 init
             // 未完成前不能捕获 self（构建 40 编译失败：used before being initialized）。
             // 0x70 只在握手/投屏时才到，不可能在 init 返回前触发，所以这里挂是安全的。
@@ -739,13 +741,13 @@ final class ZeehoOutput {
                         onLog(CWL("待命模式：已开始投屏"))
                     }
                     if homeWaitMode {
-                        // 回家访问：握手和媒体协商已通过。构建 46 路 P：握手完成立刻补发
-                        // control 1（手机驱动启动镜像），让仪表走状态上报链、[0x71c] 变 4，
-                        // 屏上出 SET 入口（对标原作者：作者日志 04:58:25 有 control 1，
-                        // 05:03 照片证实会话能在 SET 入口屏上活几分钟、不用推视频）。
-                        // 注意：握手时仪表已自己发 0x10+0x70 启动过镜像（路 D），所以这次
-                        // control 1 走 configMirror 分支——状态 1 报不报、[0x71c] 变不变 4，
-                        // 是本次实测要回答的问题。探针同时关闭（见 homeWaitLoop）：干净测试，
+                        // 回家访问：握手和媒体协商已通过。构建 47 路 P（原作者顺序）：
+                        // control 1 已在 0x20000 分支里发出（先于辅通道 0x10/0x70，
+                        // 不再 defer）；start() 只在 0x20000 到后才返回，所以到这里
+                        // control 1 一定已发过——不再像构建 46 那样入口再补发一次
+                        // （configMirror 路，实测没翻动 [0x71c]）。本次实测回答：
+                        // 0x20000 时发的 control 1 能不能让 [0x71c] 变 4、屏上出 SET 入口、
+                        // 会话不用探针视频也能活。探针关闭（见 homeWaitLoop）：干净测试，
                         // 不靠视频保活。恢复判定不变：只认重复 0x70 后有拉帧跟进。
                         report(CWL("回家访问：已连接，等仪表按 SET 回 CarPlay"))
                         onHomeWait?(true)
@@ -754,13 +756,7 @@ final class ZeehoOutput {
                             homeWaitLoopStartedAt = ProcessInfo.processInfo.systemUptime
                             repeatMediaStarts = []
                         }
-                        do {
-                            try connection.restartMirror()
-                            onLog(CWL("[回家访问] 已补发 control 1（路 P），等仪表上报状态 4（屏上出 SET 入口）"))
-                        } catch {
-                            onLog(CWL("[回家访问] 补发 control 1 失败：{1}，继续等拉帧", [String(describing: error.localizedDescription)]))
-                        }
-                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（control 1 已发、探针关闭），等原生主界面按 SET"))
+                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（control 1 已在 0x20000 发出、探针关闭），等原生主界面按 SET"))
                         do {
                             try homeWaitLoop(size: size)
                         } catch {
