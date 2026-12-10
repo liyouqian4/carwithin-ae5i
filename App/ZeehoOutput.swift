@@ -209,6 +209,12 @@ final class ZeehoOutput {
             self.onStandby = onStandby
             self.onStandbyFailure = onStandbyFailure
             self.homeWaitMode = homeWaitMode
+            // 以 homeWaitMode 出生的会话（握手循环重连轮次）本身就是回家访问会话：
+            // 死后必须走 onHomeWaitFailure 无限重连，不能走“输出失败”分支。
+            // 构建 41 实测（日志 c799bfad）：第 1 轮重连会话死于 19:28:56，因 homeWaitRequested
+            // 仍是 false 而走了输出失败分支，之后再无重连，表现为“再退出就连不上”。
+            // beginCasting 恢复 live 时会清掉它，生命周期不变。
+            self.homeWaitRequested = homeWaitMode
             self.onHomeWait = onHomeWait
             self.onHomeWaitFailure = onHomeWaitFailure
             // AE5i 私人版：永远兼容转码，不走直传。
