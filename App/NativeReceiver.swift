@@ -202,9 +202,11 @@ final class NativeReceiver {
         log(message); stopOnQueue()
         DispatchQueue.main.async { [weak self] in self?.onFailure?() }
     }
-    /// 车把按键入口：待命模式下，SET（0x10350 code 4208 按下）是“开始投屏”的触发器，
-    /// 被待命消费掉，不再转发成 CarPlay 的 SELECT；投屏开始后，后续 SET 恢复原有行为。
-    /// `*` 软退出停放时同理：仪表在绑定界面按 SET（0x10350 4208 或 0x10490 切前台）
+    /// 车把按键入口：待命画面显示时，SET（0x10350 code 4208 按下）是“切回 live”的触发器，
+    /// 被待命消费掉，不再转发成 CarPlay 的 SELECT；切回 live 后，后续 SET 恢复原有行为。
+    /// 关键：待命画面推着视频、投屏进行中，按键才走 ECSDK 透传到这里；不推视频的
+    /// 待命态收不到任何按键帧（主界面 SET 是仪表本地处理，见 AE5I.md）。
+    /// `*` 软退出停放时同理：仪表在待命画面上按 SET（0x10350 4208 或 0x10490 切前台）
     /// 都是“重新进入”的触发器，先恢复投屏；切前台还会照常发 CarPlay 主页（作者 App 同款）。
     private func handleKeyEvent(_ event: ZeehoKeyEvent) {
         if zeeho.isStandbyWaiting,
@@ -224,12 +226,12 @@ final class NativeReceiver {
             zeeho.beginCasting()
             // 不 return：继续走翻译器发 CarPlay 主页（作者 App 同款行为）。
         }
-        // 待命等 SET / `*` 停放时，上下键只是在仪表原生界面上翻页：
-        // 记日志，不转发成 CarPlay 上下曲，免得在仪表主界面翻页时后台乱切歌。
-        //（原作者版实测：原生界面翻页也有按键帧，会话活着时仪表什么键都送。）
+        // 待命画面显示时，上下键没有可翻的界面：记日志，不转发成 CarPlay 上下曲，
+        // 免得在待命画面上按上下键时后台乱切歌。
+        //（原作者版实测：会话活着时仪表什么键都送。）
         if zeeho.isStandbyWaiting || zeeho.isSoftParked,
            case .pxcButton(let code, let type) = event, code == 4176 || code == 4177 {
-            if type != 0 { log(CWL("仪表原生界面翻页（等 SET）：忽略上下键，不切歌")) }
+            if type != 0 { log(CWL("待命画面（等 SET）：忽略上下键，不切歌")) }
             return
         }
         keyTranslator.handle(event)
@@ -244,11 +246,14 @@ final class NativeReceiver {
     /// 注意：`*` 退出已改走软退出（parkZeehoOutput），这里是硬停输出，备用。
     func stopZeehoOutput() { queue.async { [weak self] in self?.zeeho.stop() } }
 
-    /// `*` 软退出：只停仪表输出（发停止投屏通知、停视频），会话保持；
+    /// `*` 软退出：切待命画面保活（不发停止投屏通知、不停视频循环），会话保持；
     /// 不动本机 CarPlay 会话（NWListener + AirPlay 会话 + sameDevice 都留着），
-    /// 仪表留在绑定状态，按 SET（0x10350 / 0x10490 切前台）可直接恢复投屏。
+    /// 仪表显示待命画面，按 SET（0x10350 / 0x10490 切前台）可直接切回 live。
     /// 和 `stopZeehoOutput()`（硬停输出、关 PXC）不同：这里不关连接。
     func parkZeehoOutput() { queue.async { [weak self] in self?.zeeho.park() } }
+
+    /// 是否正显示待命画面（`*` 软退出停放中，或开局待命等 SET）：供 `*` 重按忽略用；直接读会话状态，不经过队列。
+    func isZeehoParked() -> Bool { zeeho.isSoftParked || zeeho.isStandbyWaiting }
 
     /// 是否正在投屏（视频在流），供省电看门狗用；直接读会话状态，不经过队列。
     func isActivelyCasting() -> Bool { zeeho.isCasting }

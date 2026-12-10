@@ -463,13 +463,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running else { return }
             self.log(message)
             if self.softParkedAfterStar {
-                // `*` 退出后会话死了：仪表把 0x20590 control 0 当成整个会话结束
-                //（日志 6aee447d 19:55:46：同一秒 TCP10711 关闭，之后零按键帧）。
-                // 但 SET 重进是通的（原作者版实测：原生主界面按 SET 两次进 CarPlay，
-                // 原生界面翻页也有按键帧——会话活着时仪表什么键都往手机上送）。
-                // 所以不再等探针“消失重现”（仪表根本没消失，永远等不到），
-                // 立刻以后台待命方式重连：会话连着、不推视频、等 SET；
-                // SET 一到就恢复投屏。重连被拒时最多试 3 次，之后回退探针。
+                // `*` 退出后会话死了（待命画面保活后已很少见：`*` 不再发 control 0，
+                // 会话一般死不了；死多半是仪表侧异常或 Wi-Fi 掉了）。
+                // 不再等探针“消失重现”（仪表根本没消失，永远等不到），
+                // 立刻以后台待命方式重连：新会话同样进待命画面保活（推待命画面、
+                // 等 SET）；SET 一到就切回 live。重连被拒时最多试 3 次，之后回退探针。
                 if self.starStandbyReconnectAttempts < 3 {
                     self.starStandbyReconnectAttempts += 1
                     self.log(CWL("[* 退出] 会话已断开，正在以后台待命方式重连，等仪表按 SET…"))
@@ -1194,26 +1192,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 蓝牙唤醒管理器在界面层之外的日志出口（AppDelegate 接上）。
     func logExternal(_ message: String) { log(message) }
 
-    /// `*` 短按：退出投屏（软退），回仪表原生界面。
-    /// 先发 0x20590 停止投屏通知、停视频（park）；仪表收到 control 0 会把整个
-    /// PXC 会话关掉（日志 6aee447d 19:55:46：同一秒 TCP10711 关闭），所以会话
-    /// 其实保不住——会话一死就走 onZeehoStandbyFailure，立刻以后台待命方式重连
-    ///（会话连着、不推视频、等 SET），SET 一到就恢复投屏。原作者版实测 SET
-    /// 重进是通的（原生主界面按 SET 两次进 CarPlay），所以这条路走得通。
+    /// `*` 短按：退出投屏（软退），切待命画面保活。
+    /// 不再发 0x20590 control 0——实测 control 0 会让仪表关整个会话
+    /// （日志 6aee447d 19:55:46：同一秒 TCP10711 关闭），“会话保持”不成立。
+    /// 改走待命画面保活（park）：会话、心跳、视频循环都保持，只把画面换成静态
+    /// 待命卡（5 FPS）；投屏进行中按键继续透传，仪表按 SET 直接切回 live。
+    /// 待命画面已显示时重复按 `*` 直接忽略（已退出，无需重复停放、不刷日志）。
     /// 抑制（zeehoUserExitedCasting）只拦 App 自己主动发起的重连，
     /// 仪表 SET 发起的恢复不受影响。
     /// 注意：停放时会话万一死了，不再进空闲监听探针（仪表根本没消失，探针等不到），
     /// 而是待命重连；重连 3 次都失败才回退探针。
     func stopFromStarKey() {
-        guard running, !exitedIdle else { return }
+        guard running, !exitedIdle, !receiver.isZeehoParked() else { return }
         // 1. 置抑制：蓝牙唤醒 / 其他自动启动不再自己连回来。
         ZeehoBLEWake.setUserExited()
-        // 2. 软退出：只停仪表输出，会话保持。
+        // 2. 软退出：切待命画面保活，会话保持。
         softParkedAfterStar = true
         receiver.parkZeehoOutput()
-        log(CWL("已按 * 退出投屏：仪表回到原生界面；仪表上按 SET 可直接重新进入 CarPlay"))
-        statusLabel.text = CWL("已退出投屏（按 *）：仪表回到原生界面，仪表上按 SET 可直接重新进入")
-        updateZeehoStatus(CWL("已退出投屏（按 *）：仪表回到原生界面，仪表上按 SET 可直接重新进入；点「重新进入 CarPlay」也可手动重连"))
+        log(CWL("已按 * 退出投屏：仪表显示待命画面；仪表上按 SET 可直接重新进入 CarPlay"))
+        statusLabel.text = CWL("已退出投屏（按 *）：仪表显示待命画面，仪表上按 SET 可直接重新进入")
+        updateZeehoStatus(CWL("已退出投屏（按 *）：仪表显示待命画面，仪表上按 SET 可直接重新进入；点「重新进入 CarPlay」也可手动重连"))
         startButton.setTitle(CWL("重新进入 CarPlay"), for: .normal)
         startButton.configuration?.image = UIImage(systemName: "play.fill")
     }
@@ -1419,7 +1417,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 并结束 `*` 退出后的空闲监听。
     @discardableResult
     /// - forceStandby：`true` 时强制待命模式（不看待命开关），
-    ///   供 `*` 退出后待命重连用：会话连着、不推视频、等仪表按 SET。
+    ///   供 `*` 退出后待命重连用：会话连着、推待命画面保活、等仪表按 SET。
     ///   强制待命重连时不清除 `softParkedAfterStar`（仍在 `*` 停放状态里，
     ///   待命会话一旦失败还要再试；开始投屏时由 onZeehoStandby(false) 清除）。
     private func startReceiver(automatic: Bool, forceStandby: Bool = false) -> Bool {
@@ -1460,7 +1458,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: false,
             deviceID: ReceiverConfiguration.persistentDeviceID())
         configureDisplay(&config)
-        // `*` 退出后待命重连：不管待命开关，都强制待命（连上、等 SET、不推视频）。
+        // `*` 退出后待命重连：不管待命开关，都强制待命（连上、推待命画面保活、等 SET）。
         if forceStandby { config.zeehoStandbyMode = true }
         do { try config.validate(requiresWiFiCredentials: requiresWiFiCredentials) } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))

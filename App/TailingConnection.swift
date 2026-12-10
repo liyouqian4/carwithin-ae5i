@@ -53,11 +53,13 @@ final class TailingConnection: @unchecked Sendable {
     private var sentH264Prefix = false
     private var mediaStarted = false
     private var mediaSize: InstrumentFrameSize?
-    /// 待命模式：握手时先不发 0x20590 control 1（开始投屏通知），只连上、等 SET 再发。
+    /// 待命模式：握手时先不发 0x20590 control 1（开始投屏通知），只连上。
     /// 构建 37 实测（日志 3c04b213）已证实：不发 control 1 也一样约 11 秒被仪表掐会话，
     /// 超时与 control 1 无关。待命的真正问题是触发信号错了——主界面 SET 是仪表本地
-    /// 处理（clickEnter 直接启动投屏活动），根本不会发 0x10350 按键帧给手机；
-    /// 诊断版（构建 38）先把按 SET 时线上的信号记下来，再定触发方式。
+    /// 处理（clickEnter 直接启动投屏活动），根本不会发 0x10350 按键帧给手机。
+    /// 结论（构建 39）：待命画面保活——进入待命画面即补发 control 1 并按 5 FPS 推
+    /// 静态待命画面（见 ZeehoOutput.ensureMirrorStarted / pumpStandbyCard），
+    /// 投屏进行中按键才走 ECSDK 透传，SET 到时直接切回 live。
     private let deferMirrorStart: Bool
     /// 是否已发过 0x20590 control 1。`stopMirror` 只在发过时才发 control 0；
     /// 待命 defer 时还没发过，`stopMirror` 直接返回，不发无意义的 control 0。
@@ -431,15 +433,16 @@ final class TailingConnection: @unchecked Sendable {
                 try sendControl(socket, command: 0x205a0, identifier: 5, object: ["isMaskVisible": false])
                 if isZeeho {
                     if deferMirrorStart {
-                        // 待命模式：先连上、不发 control 1，等 SET 再发。
-                        // 只设 reverseControl 并唤醒 start()，仪表停在“已连接、未投屏”，
-                        // 显示 SET 确认屏，不会因 10 秒无视频掐会话。
+                        // 待命模式：先连上、不发 control 1。只设 reverseControl 并唤醒 start()，
+                        // control 1 由待命画面入口补发（ZeehoOutput.ensureMirrorStarted）。
+                        // 注意：不推视频的“已连接、未投屏”状态约 11 秒就会被仪表掐会话
+                        // （日志 3c04b213），所以不能在这里停——必须立刻进待命画面保活。
                         condition.lock()
                         defer { condition.unlock() }
                         try checkLocked()
                         if reverseControl == nil {
                             reverseControl = socket
-                            log(CWL("极核待命：已连接仪表，等 SET 再发开始投屏通知"))
+                            log(CWL("极核待命：已连接仪表，待命画面入口再发开始投屏通知"))
                             condition.broadcast()
                         }
                     } else {
@@ -472,9 +475,12 @@ final class TailingConnection: @unchecked Sendable {
         condition.broadcast()
     }
 
-    /// `*` 软退出：发 0x20590 {"control": 0} 让仪表回原生界面，但不关连接、不断心跳。
-    /// 只在会话还活着、且发过 control 1 时调用；待命 defer 时还没发过 control 1，
-    /// 直接返回，不发无意义的 control 0。发失败只记日志，不抛错（调用方不按连接失败处理）。
+    /// 发 0x20590 {"control": 0} 让仪表回原生界面，但不关连接、不断心跳。
+    /// 注意：`*` 软退出已不再调它——实测 control 0 会让仪表关整个会话
+    /// （日志 6aee447d），`*` 改走待命画面保活（ZeehoOutput.parkForSoftExit）。
+    /// 目前没有调用方，保留作备用；只在会话还活着、且发过 control 1 时才发；
+    /// 待命 defer 时还没发过 control 1，直接返回，不发无意义的 control 0。
+    /// 发失败只记日志，不抛错（调用方不按连接失败处理）。
     func stopMirror() {
         condition.lock()
         let reverse = (failure == nil && mirrorControlSent) ? reverseControl : nil

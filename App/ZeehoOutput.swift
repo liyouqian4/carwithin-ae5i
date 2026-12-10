@@ -1,5 +1,6 @@
 import CoreImage
 import Foundation
+import UIKit
 import VideoToolbox
 
 /// Keeps encoding and the instrument's TCP frame requests off the CarPlay receive queue.
@@ -68,8 +69,8 @@ final class ZeehoOutput {
     /// 待命模式：用户点“直接开始投屏”时调用，进入视频发送。
     func beginCasting() { session?.beginCasting() }
 
-    /// `*` 软退出：只停仪表输出（发停止投屏通知、停视频），不动本机 CarPlay 会话，
-    /// 也不关 PXC 连接；仪表留在绑定状态，按 SET 可直接恢复。
+    /// `*` 软退出：切待命画面保活（不发停止投屏通知、不停视频循环），不动本机 CarPlay 会话，
+    /// 也不关 PXC 连接；仪表显示待命画面，按 SET 可直接切回 live。
     func park() { session?.parkForSoftExit() }
 
     /// `*` 软退出：是否正停放等 SET，供按键入口拦截 SET / 切前台用。
@@ -151,6 +152,12 @@ final class ZeehoOutput {
         private var mirrorDeferred = false
         /// 恢复投屏后下一帧强制关键帧（lock 保护）：仪表重启解码器后需要 IDR 才能出画面。
         private var forceKeyframeOnce = false
+        /// 待命画面保活（只在会话输出线程上读写）：静态卡的像素缓冲（每会话按实际尺寸生成一次），
+        /// 上一次推待命画面的时间（5 FPS 节奏用），以及待命画面首帧是否已记过日志
+        /// （与 live 的 sentPicture 分开，互不干扰）。
+        private var cachedStandbyCard: CVPixelBuffer?
+        private var lastCardSendAt = -Double.infinity
+        private var cardPictureSent = false
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
              frameRate: ZeehoFrameRate,
@@ -197,52 +204,61 @@ final class ZeehoOutput {
             }
         }
 
-        /// 待命模式：是否正等 SET（按键入口用它判断要不要拦截 SET）。
+        /// 待命模式：是否正显示待命画面等 SET（按键入口用它判断要不要拦截 SET）。
         var isStandbyWaiting: Bool {
             lock.withLock { standbyMode && standbyParked && !cancelled }
         }
 
-        /// `*` 软退出：是否正停放等 SET（按键入口用它判断要不要拦截 SET / 切前台）。
+        /// `*` 软退出：是否正显示待命画面等 SET（按键入口用它判断要不要拦截 SET / 切前台）。
         var isSoftParked: Bool {
             lock.withLock { softParked && !cancelled }
         }
 
-        /// 是否正在投屏（视频在流）：会话存在、没在开局待命等 SET、没被 `*` 软退出停放。
+        /// 是否正在投屏（live 视频在流）：会话存在、没在开局待命等 SET、没被 `*` 软退出停放。
+        /// 待命画面保活时视频也在流，但推的是静态卡、不算 live 投屏，所以这里仍为 false；
+        /// 省电看门狗用它判断“有没有在投屏”，待命画面 30 分钟无 live 投屏仍自动停（语义不变）。
         /// 注意正常投屏时 standbyReleased 也是 false（只在待命/恢复路径里置位），
         /// 所以不能拿 standbyReleased 判断；待命等 SET 看 standbyParked，`*` 停放看 softParked。
-        /// 省电看门狗用它判断“有没有在投屏”，不靠 Wi-Fi（车机 Wi-Fi 熄火后也不断，见 AE5I.md）。
+        /// 不靠 Wi-Fi（车机 Wi-Fi 熄火后也不断，见 AE5I.md）。
         var isCasting: Bool {
             lock.withLock { !standbyParked && !softParked && !cancelled }
         }
 
-        /// `*` 软退出：发停止投屏通知、停视频，会话与心跳保持，仪表留在绑定状态。
-        /// 由 NativeReceiver 的软退出路径调用；失败只记日志，不抛错。
+        /// `*` 软退出：不再发 0x20590 control 0——实测 control 0 会让仪表关整个会话
+        /// （日志 6aee447d），“会话保持”只在仪表配合时才成立，它不配合。
+        /// 改切待命画面保活：会话、心跳、视频循环都保持，只把画面换成静态待命卡
+        /// （5 FPS，见 pumpStandbyCard）；投屏进行中按键继续走 ECSDK 透传，
+        /// 仪表按 SET 可直接切回 live。由 NativeReceiver 的软退出路径调用。
+        /// 已在待命画面时重复按 `*` 直接忽略，不重复停放、不刷日志。
         func parkForSoftExit() {
             let shouldPark = lock.withLock { () -> Bool in
-                guard !cancelled else { return false }
+                guard !cancelled, !softParked, !standbyParked else { return false }
                 softParked = true
-                mirrorStopped = true
                 return true
             }
             guard shouldPark else { return }
-            connection.stopMirror()
-            onLog(CWL("[* 退出] 已停投屏，会话保持，仪表按 SET 可直接重新进入"))
+            onLog(CWL("[* 退出] 进入待命画面保活（5 FPS），会话保持，仪表按 SET 可直接重新进入"))
         }
 
-        /// 待命模式：收到 SET 或用户点“直接开始投屏”时调用，进入视频发送。
-        /// 两种情况都要发 0x20590 control 1：开局待命时握手没发过（defer，等 SET 再发），
-        /// `*` 软退出后发过 control 0、要重发 control 1。发完强制下一帧为关键帧
-        /// （仪表重启解码器后需要 IDR 才能出画面）。
+        /// 待命画面恢复：收到 SET、switchFront 或用户点“直接开始投屏”时调用，切回 live 视频。
+        /// control 1 只在还没发过时补发（开局待命 defer 时；待命画面入口已补发过一次的
+        /// 不再重复）。无论 control 1 发没发，从待命画面切回 live 都强制下一帧为关键帧——
+        /// 待命画面是 IDR-only 的静态帧，live 第一帧若是 P 帧会拿待命画面当参考帧解出重影。
         func beginCasting() {
-            let needsMirrorStart = lock.withLock { () -> Bool in
+            let (needsMirrorStart, wasCard) = lock.withLock { () -> (Bool, Bool) in
                 standbyReleased = true
                 let restart = mirrorStopped || mirrorDeferred
+                // 待命画面（开局待命 standbyParked / `*` 停放 softParked）也是要清的状态：
+                // 只清 softParked 会让待命画面循环继续跑，live 永远回不来。
+                let wasCard = softParked || standbyParked
                 softParked = false
                 mirrorStopped = false
                 mirrorDeferred = false
-                if restart { forceKeyframeOnce = true }
-                return restart
+                if restart || wasCard { forceKeyframeOnce = true }
+                if wasCard { cardPictureSent = false }
+                return (restart, wasCard)
             }
+            if wasCard { onLog(CWL("待命画面：收到恢复，切回 live CarPlay 视频")) }
             guard needsMirrorStart else { return }
             do {
                 try connection.restartMirror()
@@ -250,6 +266,188 @@ final class ZeehoOutput {
                 onLog(CWL("重新开始投屏失败：{1}", [String(describing: error.localizedDescription)]))
             }
             requestKeyframe()
+        }
+
+        /// 待命画面保活：进入待命画面即视为已开始投屏。defer 时 control 1 还没发过，
+        /// 在这里补发（复用 restartMirror，不另起控制消息），再推待命画面；
+        /// 已发过则什么都不做。补发失败只记日志、不抛错——拉帧循环仍会跑，
+        /// 会话真死了由 checkHealth 发现。
+        private func ensureMirrorStarted() {
+            let needsStart = lock.withLock { () -> Bool in
+                guard mirrorDeferred else { return false }
+                mirrorDeferred = false
+                forceKeyframeOnce = true
+                return true
+            }
+            guard needsStart else { return }
+            do {
+                try connection.restartMirror()
+            } catch {
+                onLog(CWL("待命画面：补发开始投屏通知失败：{1}", [String(describing: error.localizedDescription)]))
+            }
+        }
+
+        /// 待命画面保活：按 5 FPS 的节奏推静态卡，一次调用只做一小片工作（由两个待命循环反复调）。
+        /// 编码策略：每次都经现有 `encode()` 重编码（不是缓存一帧复发）——复用已验证的
+        /// live 路径（同一编码器、同一 SPS/PPS 处理、同一拉帧应答顺序），仪表解码器看到
+        /// 的就是一段正常码流；静态图 5 FPS 的重编码开销可忽略。每帧都强制关键帧
+        /// （IDR-only）：静态内容下 IDR 很小，换来零帧间依赖——任何一帧损坏下一帧即恢复。
+        /// 拉帧处理：先把已到的拉帧请求全部消费掉再发一帧——仪表拉帧快于 5 FPS 时，
+        /// 不消费的请求会在 socket 里积压、反压堵住仪表视频线程；仪表不拉帧时只等，
+        /// 不报错，会话靠心跳维持，断开由 checkHealth 发现。
+        /// 只在会话已死时抛错（调用方走既有失败链）；其它读写失败只记日志、不掐会话。
+        private func pumpStandbyCard(size: InstrumentFrameSize) throws {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastCardSendAt >= 0.2 else { Thread.sleep(forTimeInterval: 0.05); return }
+            var pulls = 0
+            while pulls < 64, connection.videoChannelHasData() {
+                do {
+                    try connection.waitForH264Request()
+                    pulls += 1
+                } catch {
+                    do { try connection.checkHealth() } catch let healthError { throw healthError }
+                    onLog(CWL("[诊断] 待命画面：拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                    break
+                }
+            }
+            guard pulls > 0 else { Thread.sleep(forTimeInterval: 0.05); return }
+            guard let card = standbyCardBuffer(size: size) else { Thread.sleep(forTimeInterval: 0.05); return }
+            var sent = false
+            for _ in 0..<10 where active {
+                let result = queue.sync { () -> H264EncodedFrame? in
+                    guard active else { return nil }
+                    return encode(card, size: size, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)
+                }
+                guard let result else { Thread.sleep(forTimeInterval: 0.05); continue }
+                do {
+                    try connection.sendH264(result.data)
+                    sent = true
+                } catch {
+                    do { try connection.checkHealth() } catch let healthError { throw healthError }
+                    onLog(CWL("待命画面：发送失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                }
+                break
+            }
+            guard sent else { return }
+            lastCardSendAt = ProcessInfo.processInfo.systemUptime
+            reportCardFrameSent(size: size)
+        }
+
+        /// 待命画面帧的 FPS/内存记账：与 reportFrameSent 共用计数器（同线程调用），
+        /// 但日志和状态文案分开——待命画面不记成 live 首帧，也不覆盖界面上的待命状态文案。
+        private func reportCardFrameSent(size: InstrumentFrameSize) {
+            let now = ProcessInfo.processInfo.systemUptime
+            let firstCard = lock.withLock {
+                if cardPictureSent { return false }
+                cardPictureSent = true
+                return true
+            }
+            if firstCard { onLog("待命画面首帧已发送 · \(size) · 5 FPS") }
+            if let started = lastReply {
+                counter &+= 1
+                let duration = now - started
+                if duration >= 5 {
+                    let rate = Double(counter) / duration
+                    let footprint = Self.physFootprintMB()
+                    let memory = footprint >= 0 ? String(format: " · 内存 %.0f MB", footprint) : ""
+                    onLog(String(format: "待命画面实际发送 %.1f FPS，目标 5 FPS（%.1f 秒 / %u 帧）%@",
+                                 rate, duration, counter, memory))
+                    if footprint > 3000 {
+                        onLog("内存已超 3000 MB，iOS 随时会以内存不足杀掉 App（上限约 6.6 GB），请先停掉投屏再重开，别等它闪退")
+                    }
+                    counter = 0
+                    lastReply = now
+                }
+            } else {
+                lastReply = now
+            }
+        }
+
+        /// 待命画面存活标记：进入待命画面后 15/30/60 秒各记一次“会话仍活着”，只记一次不刷屏。
+        /// `since` 与 `fired` 由调用方循环局部保存（开局待命与 `*` 停放各一份）。
+        private func logCardSurvivalMarkers(since: Double, fired: inout Set<Int>) {
+            let elapsed = ProcessInfo.processInfo.systemUptime - since
+            for mark in [15, 30, 60] where elapsed >= Double(mark) && !fired.contains(mark) {
+                fired.insert(mark)
+                onLog(CWL("待命保活：会话仍活着，已 {1} 秒", [String(describing: mark)]))
+            }
+        }
+
+        /// 待命画面：静态卡，按会话尺寸现场画（深色底 + 大字“按 SET 进入 CarPlay” +
+        /// 小字“极核 CarPlay”），无 logo、无图片、无 EVA/NERV 元素。
+        /// UIGraphicsImageRenderer 是独立渲染器，可在后台线程用（与主线程无关）。
+        private func standbyCardImage(size: InstrumentFrameSize) -> CGImage? {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: size.width, height: size.height), format: format)
+            let uiImage = renderer.image { _ in
+                let bounds = CGRect(x: 0, y: 0, width: size.width, height: size.height)
+                UIColor(red: 0.07, green: 0.08, blue: 0.12, alpha: 1).setFill()
+                UIRectFill(bounds)
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = .center
+                // 大字按高度 11% 起，太宽就等比缩小，保证左右各留 5% 边距。
+                var bigFontSize = CGFloat(size.height) * 0.11
+                var bigAttributes: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.boldSystemFont(ofSize: bigFontSize),
+                    .foregroundColor: UIColor.white,
+                    .paragraphStyle: paragraph,
+                ]
+                let bigText = "按 SET 进入 CarPlay" as NSString
+                var bigTextSize = bigText.size(withAttributes: bigAttributes)
+                let maxTextWidth = CGFloat(size.width) * 0.9
+                if bigTextSize.width > maxTextWidth {
+                    bigFontSize *= maxTextWidth / bigTextSize.width
+                    bigAttributes[.font] = UIFont.boldSystemFont(ofSize: bigFontSize)
+                    bigTextSize = bigText.size(withAttributes: bigAttributes)
+                }
+                let smallFontSize = CGFloat(size.height) * 0.05
+                let smallAttributes: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: smallFontSize),
+                    .foregroundColor: UIColor(white: 0.65, alpha: 1),
+                    .paragraphStyle: paragraph,
+                ]
+                let smallText = "极核 CarPlay" as NSString
+                let smallTextSize = smallText.size(withAttributes: smallAttributes)
+                let gap = CGFloat(size.height) * 0.04
+                let totalHeight = bigTextSize.height + gap + smallTextSize.height
+                var y = (CGFloat(size.height) - totalHeight) / 2
+                bigText.draw(in: CGRect(x: 0, y: y, width: CGFloat(size.width), height: bigTextSize.height), withAttributes: bigAttributes)
+                y += bigTextSize.height + gap
+                smallText.draw(in: CGRect(x: 0, y: y, width: CGFloat(size.width), height: smallTextSize.height), withAttributes: smallAttributes)
+            }
+            return uiImage.cgImage
+        }
+
+        /// 待命画面像素缓冲：每会话按实际尺寸生成一次、复用；已是目标尺寸，
+        /// `encode()` 里 `fittedImage` 会原样返回，不缩放、不拷贝。
+        private func standbyCardBuffer(size: InstrumentFrameSize) -> CVPixelBuffer? {
+            if let cachedStandbyCard { return cachedStandbyCard }
+            guard let image = standbyCardImage(size: size),
+                  let buffer = Self.pixelBuffer(from: image) else { return nil }
+            cachedStandbyCard = buffer
+            return buffer
+        }
+
+        /// CGImage → 32BGRA CVPixelBuffer（编码器输入格式），供待命画面用。
+        private static func pixelBuffer(from image: CGImage) -> CVPixelBuffer? {
+            var buffer: CVPixelBuffer?
+            let attrs = [kCVPixelBufferCGImageCompatibilityKey: true,
+                         kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary
+            guard CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
+                                      kCVPixelFormatType_32BGRA, attrs, &buffer) == kCVReturnSuccess,
+                  let buffer else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer),
+                                          width: image.width, height: image.height,
+                                          bitsPerComponent: 8,
+                                          bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)) else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return buffer
         }
 
         func start() {
@@ -260,31 +458,29 @@ final class ZeehoOutput {
                     guard active else { return }
                     report("仪表已连接 · \(size)，等待 CarPlay 画面…")
                     if standbyMode {
-                        // 待命模式：握手和媒体协商已通过，但先不发视频，等仪表按 SET 再开始。
-                        // 保持 PXC 连接，心跳照常；仪表不发 SET 时可点“直接开始投屏”。
+                        // 待命画面保活：握手和媒体协商已通过。进入待命画面即视为已开始投屏：
+                        // defer 的 control 1 在这里补发，再按 5 FPS 推静态待命画面——仪表看到
+                        // 视频在流就不会约 11 秒掐会话。原作者版就是一直推桌面视频保活的。
+                        // 旧设计“连上、不推视频、等 SET 帧”已被实测推翻：主界面 SET 是仪表本地
+                        // 处理，不发按键帧（日志 3c04b213、83682143；朋友 05:23 确认待命时
+                        // “什么键都按了，但没有效果”）；不推视频的会话约 11 秒必被掐，
+                        // 与 control 1 发没发无关。现在 SET 能到，是因为待命画面推着视频、
+                        // 投屏进行中，按键才走 ECSDK 透传。
                         report(CWL("已连接，等待按 SET 进入投屏…"))
-                        onLog(CWL("待命模式：已连接仪表，等待仪表按 SET 开始投屏；也可点“直接开始投屏”"))
+                        onLog(CWL("待命模式：已连接仪表，待命画面保活中，仪表按 SET 切回 CarPlay；也可点“直接开始投屏”"))
                         onStandby?(true)
                         lock.withLock { standbyParked = true }
+                        ensureMirrorStarted()
+                        onLog(CWL("进入待命画面保活（5 FPS）"))
                         var released = false
                         var disconnected: Error?
-                        // 诊断版（构建 38）：待命时轮询视频通道是否出现待读数据，
-                        // 只记日志、不消费、不触发投屏。仪表按 SET 后若来拉帧（0x72），
-                        // 这里会先看到“视频通道有待读数据”，再看会话是活是死。
-                        // 同时控制/媒体通道的每条来信也在 TailingConnection 里逐条记日志。
-                        var videoDataSeen = false
+                        let cardSince = ProcessInfo.processInfo.systemUptime
+                        var markersFired = Set<Int>()
                         while active && !released {
                             if lock.withLock({ standbyReleased }) { released = true; break }
                             do { try connection.checkHealth() } catch { disconnected = error; break }
-                            if connection.videoChannelHasData() {
-                                if !videoDataSeen {
-                                    videoDataSeen = true
-                                    onLog(CWL("[诊断] 视频通道出现待读数据（仪表可能已开始拉帧）"))
-                                }
-                            } else {
-                                videoDataSeen = false
-                            }
-                            Thread.sleep(forTimeInterval: 0.1)
+                            logCardSurvivalMarkers(since: cardSince, fired: &markersFired)
+                            do { try pumpStandbyCard(size: size) } catch { disconnected = error; break }
                         }
                         lock.withLock { standbyParked = false }
                         onStandby?(false)
@@ -309,14 +505,27 @@ final class ZeehoOutput {
                         onLog("极核使用兼容转码，CarPlay 源画面 \(sourceSize)，仪表输出 \(size)")
                         var first = true
                         var nextFrame = ProcessInfo.processInfo.systemUptime
+                        // 待命画面存活标记用的循环局部状态（进入待命画面时起表）。
+                        var cardSince = -Double.infinity
+                        var cardMarkersFired = Set<Int>()
+                        var wasParked = false
                         while active {
                             try connection.checkHealth()
-                            // `*` 软退出停放：不发视频、不等拉帧（仪表已停拉，5 秒会超时），
-                            // 只保活；beginCasting() 放行后继续。
+                            // `*` 软退出停放：不再睡过去——改推待命画面保活（5 FPS），会话、
+                            // 心跳、拉帧应答都保持；beginCasting() 放行后继续 live。
+                            // 旧行为（停视频、不等拉帧）的问题：control 0 会让仪表关会话，
+                            // 且不推视频的待命会话约 11 秒被掐（日志 2f59a4ad、3c04b213）。
                             if lock.withLock({ softParked }) {
-                                Thread.sleep(forTimeInterval: 0.1)
+                                if !wasParked {
+                                    wasParked = true
+                                    cardSince = ProcessInfo.processInfo.systemUptime
+                                    cardMarkersFired = []
+                                }
+                                logCardSurvivalMarkers(since: cardSince, fired: &cardMarkersFired)
+                                try pumpStandbyCard(size: size)
                                 continue
                             }
+                            wasParked = false
                             let ready = queue.sync { latest != nil }
                             if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
                             let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
@@ -356,8 +565,9 @@ final class ZeehoOutput {
                         }
                     }
                 } catch {
-                    // `*` 软退出停放时会话死了：通知界面层回退到空闲监听探针
-                    //（等仪表消失重现再重连），而不是静默收尾；其它情况只记日志（行为不变）。
+                    // 待命画面下会话死了：通知界面层走 onZeehoStandbyFailure 回退链
+                    //（`*` 后待命重连、重连 3 次失败才回空闲监听探针），而不是静默收尾；
+                    // 其它情况只记日志（行为不变）。
                     let diedWhileParked = lock.withLock { softParked }
                     if active {
                         onLog(CWL("极核输出失败：{1}", [String(describing: error.localizedDescription)]))
