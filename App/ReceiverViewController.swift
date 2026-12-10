@@ -126,6 +126,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var homeWaitActive = false
     /// 回家访问重连轮数：握手循环每次掐断→重连记一次（诊断用，日志里看得到）。
     private var homeWaitRounds = 0
+    /// 上一轮回家访问握手开始的时刻（uptime，handleZeehoHomeWait(true) 里刷新）：
+    /// 构建 46 防空转猛冲用——上轮活不到 2 秒就死时，等满 2 秒再起下一轮。
+    private var lastHomeWaitRoundStartedAt = -Double.infinity
     private var exitedAt: Date?
     /// 空闲监听的探测目标（进入监听时在主线程解析好：上次自动发现的仪表 IP，
     /// 没有就用手动填的仪表 IP，默认 192.168.0.1）。
@@ -1245,6 +1248,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard running else { return }
         if waiting {
             homeWaitActive = true
+            // 每轮握手进入都刷新：handleZeehoHomeWaitFailure 靠它算上轮活了多久。
+            lastHomeWaitRoundStartedAt = ProcessInfo.processInfo.systemUptime
             statusLabel.text = CWL("已回原生主界面：正在握手循环维持连接，调完设置按 SET 回 CarPlay")
         } else {
             // 已切回 live（SET 到了）：回家访问结束，`[0x748]==2` 劫持只在导航页，
@@ -1257,13 +1262,33 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     /// 回家访问下会话断开：仪表约 11 秒掐断是设计内的循环，无限重连握手，
     /// 不计失败、不回空闲监听；直到回投屏（handleZeehoHomeWait(false)）或看门狗 30 分钟自停。
+    /// 构建 46：上轮活不到 2 秒就死时，等满 2 秒再起下一轮——构建 45 实测后半段
+    /// 2 秒内连死 16 轮（第 8–23 轮），空转猛冲；正常约 11 秒一轮的不受影响。
+    /// 延迟重连走主队列 asyncAfter，期间用户回投屏/停了 App 会因 homeWaitActive/running
+    /// 已变而跳过，不会误启动。
     private func handleZeehoHomeWaitFailure(_ message: String) {
         guard running else { return }
         // onHomeWaitFailure 只在回家访问模式下触发；失败本身就证明正在回家访问，
         // 不依赖 homeWaitActive（goHomeFromStandby 是主线程异步回调，可能还没跑到）。
         homeWaitActive = true
-        homeWaitRounds += 1
         log(message)
+        let lived = ProcessInfo.processInfo.systemUptime - lastHomeWaitRoundStartedAt
+        guard lived < 2 else {
+            startNextHomeWaitRound(failureMessage: message)
+            return
+        }
+        let wait = 2 - lived
+        log(String(format: "[回家访问] 上轮只活了 %.1f 秒，等 %.1f 秒再重连（防空转猛冲）", lived, wait))
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, self.running, self.homeWaitActive else { return }
+            self.startNextHomeWaitRound(failureMessage: message)
+        }
+    }
+
+    /// 起下一轮回家访问握手：计数、记日志、启动接收；启动失败（Wi-Fi 掉了等）
+    /// 则回空闲监听探针，探到仪表再重连。
+    private func startNextHomeWaitRound(failureMessage: String) {
+        homeWaitRounds += 1
         log(CWL("[回家访问] 第 {1} 轮重连握手…", [String(homeWaitRounds)]))
         if startReceiver(automatic: true, forceHomeWait: true) {
             statusLabel.text = CWL("已回原生主界面：正在握手循环维持连接，调完设置按 SET 回 CarPlay")
@@ -1272,7 +1297,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 启动失败（Wi-Fi 掉了等）：回空闲监听探针，探到仪表再重连。
         homeWaitActive = false
         enterExitedIdleListening()
-        statusLabel.text = message
+        statusLabel.text = failureMessage
     }
 
     /// 进空闲监听：每 2 秒探一次仪表 10930。探针本身不重连，

@@ -189,6 +189,9 @@ final class ZeehoOutput {
         /// 路 C 探针（只在会话输出线程上读写）：home-wait 里回应 0x72 拉帧推一帧待命画面
         /// 的节流时间戳与已发帧数。构建 43 探路用：验证拉帧是不是 ack 驱动、会话会不会
         /// 因此活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
+        /// 构建 46：探针默认关闭（homeWaitProbeEnabled = false）——干净测试 control 1
+        /// 翻状态 4 后会话能否不靠视频活着。探针代码留着，想恢复时把开关改回 true 即可。
+        private let homeWaitProbeEnabled = false
         private var lastProbeSendAt = -Double.infinity
         private var probeFramesSent = 0
         /// 探针读失败日志节流（只在会话输出线程上读写）：同类失败 1 秒内只记一行，
@@ -240,7 +243,8 @@ final class ZeehoOutput {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
-            // 回家访问与开局待命一样握手时先不发 control 1（defer），control 1 由恢复时补发。
+            // 回家访问与开局待命一样，握手时先不发 control 1（defer）；区别在补发时机：
+            // 开局待命在恢复时补发；回家访问在握手完成后立刻补发（构建 46 路 P，见 home-wait 入口）。
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, onKeyEvent: onKeyEvent,
                 deferMirrorStart: standbyMode || homeWaitMode, log: onLog)
@@ -394,12 +398,12 @@ final class ZeehoOutput {
             }
         }
 
-        /// 回家访问等待循环（只在会话输出线程上跑）：握手已完成，不发 control 1；
-        /// 轮询视频通道等拉帧。构建 43 路 C 探针：回应拉帧推一帧待命画面（≤5 FPS），
-        /// 验证拉帧是不是 ack 驱动（推一帧 → 仪表消费 → 再拉一帧）、会话会不会因此
-        /// 活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
-        /// 探路期间不以“持续拉帧”恢复——拉帧是我们自己喂出来的，恢复会发 control 1
-        /// 把设置页用户拉走；只认重复 0x70 后有拉帧跟进（0x70 是仪表重跑 Mirror::start
+        /// 回家访问等待循环（只在会话输出线程上跑）：握手已完成，control 1 已在入口补发
+        /// （构建 46 路 P）；轮询视频通道等拉帧。
+        /// 构建 46：探针关闭（homeWaitProbeEnabled = false）——只看、不读、不回应拉帧，
+        /// 干净测试 control 1 翻状态 4 后会话能否不靠视频活着（对标原作者 SET 入口屏活几分钟）。
+        /// 构建 45 已证实探针能保活，但推视频会把仪表拉回投屏画面、主界面待不住，所以这次不推视频。
+        /// 恢复判定不变：只认重复 0x70 后有拉帧跟进（0x70 是仪表重跑 Mirror::start
         /// 才发的，我们喂帧不会触发）。会话死了（仪表掐断）就抛错，调用方走
         /// onHomeWaitFailure 重连。
         private func homeWaitLoop(size: InstrumentFrameSize) throws {
@@ -408,10 +412,16 @@ final class ZeehoOutput {
             var lastPullAt = -Double.infinity
             var pullCount = 0
             var lastProbeLogCount = 0
+            var lastSurvivalLogAt = loopStartedAt
             while active {
                 if lock.withLock({ homeReleased }) { return }
                 do { try connection.checkHealth() } catch { throw error }
                 let now = ProcessInfo.processInfo.systemUptime
+                // 构建 46：每 10 秒记一次存活——control 1 翻状态 4 后会话能活多久，是本次实测的核心读数。
+                if now - lastSurvivalLogAt >= 10 {
+                    lastSurvivalLogAt = now
+                    onLog(String(format: "[回家访问] 等待中：已等 %.0f 秒（control 1 已发、探针关闭）", now - loopStartedAt))
+                }
                 // 拉帧窗口：2 秒内没新拉帧就清零，避免一次孤立事件攒着以后误触发。
                 if pullCount > 0, now - lastPullAt > 2 {
                     pullCount = 0
@@ -419,28 +429,42 @@ final class ZeehoOutput {
                     lock.withLock { repeatMediaStarts = [] }
                 }
                 if connection.videoChannelHasData() {
-                    do {
-                        let consumed = try pumpProbeFrame(size: size)
-                        guard consumed > 0 else { continue }
-                        pullCount += consumed
+                    if !homeWaitProbeEnabled {
+                        // 探针关闭：只看、不读、不回应。拉帧请求留在 socket 里，仪表在那头等着；
+                        // 构建 42 已证实不回应时仪表约 11 秒掐会话——这次看 control 1 翻状态 4 后
+                        // 是不是还掐。lastPullAt 每次都刷新，避免上面的窗口逻辑把 pullCount 清零、
+                        // “首次拉帧”反复记。
                         if firstPullAt == nil {
                             firstPullAt = now
-                            onLog(String(format: "[回家访问] 首次拉帧 0x72（进入 home-wait 后 %.1f 秒）", now - loopStartedAt))
+                            pullCount = 1
+                            onLog(String(format: "[回家访问] 收到拉帧 0x72（进入 home-wait 后 %.1f 秒，探针已关、只计数不回应）", now - loopStartedAt))
                         }
                         lastPullAt = now
-                        // 每 10 次拉帧记一次，确认续拉在跑、会话还活着。
-                        if pullCount - lastProbeLogCount >= 10 {
-                            lastProbeLogCount = pullCount
-                            onLog(String(format: "[探针] 拉帧持续中：已收 %d 次，回应 %d 帧", pullCount, probeFramesSent))
+                        Thread.sleep(forTimeInterval: 0.2)
+                    } else {
+                        do {
+                            let consumed = try pumpProbeFrame(size: size)
+                            guard consumed > 0 else { continue }
+                            pullCount += consumed
+                            if firstPullAt == nil {
+                                firstPullAt = now
+                                onLog(String(format: "[回家访问] 首次拉帧 0x72（进入 home-wait 后 %.1f 秒）", now - loopStartedAt))
+                            }
+                            lastPullAt = now
+                            // 每 10 次拉帧记一次，确认续拉在跑、会话还活着。
+                            if pullCount - lastProbeLogCount >= 10 {
+                                lastProbeLogCount = pullCount
+                                onLog(String(format: "[探针] 拉帧持续中：已收 %d 次，回应 %d 帧", pullCount, probeFramesSent))
+                            }
+                        } catch {
+                            // 会话已死（视频通道 EOF）必须抛出去走重连：checkHealth 查不出来，
+                            // 不抛就会空转刷日志（构建 43 实测：1 秒 5092 行）。
+                            if Self.isSessionClosed(error) { throw error }
+                            do { try connection.checkHealth() } catch let healthError { throw healthError }
+                            onLog(CWL("[回家访问] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
+                            Thread.sleep(forTimeInterval: 0.5)
+                            continue
                         }
-                    } catch {
-                        // 会话已死（视频通道 EOF）必须抛出去走重连：checkHealth 查不出来，
-                        // 不抛就会空转刷日志（构建 43 实测：1 秒 5092 行）。
-                        if Self.isSessionClosed(error) { throw error }
-                        do { try connection.checkHealth() } catch let healthError { throw healthError }
-                        onLog(CWL("[回家访问] 拉帧读取失败（已忽略）：{1}", [String(describing: error.localizedDescription)]))
-                        Thread.sleep(forTimeInterval: 0.5)
-                        continue
                     }
                 } else {
                     Thread.sleep(forTimeInterval: 0.05)
@@ -715,12 +739,14 @@ final class ZeehoOutput {
                         onLog(CWL("待命模式：已开始投屏"))
                     }
                     if homeWaitMode {
-                        // 回家访问：握手和媒体协商已通过。control 1 故意不发（defer）。
-                        // 构建 43 路 C 探针：回应拉帧推一帧待命画面（≤5 FPS）——仪表每轮
-                        // 自己发 0x10+0x70 启动镜像、只发一次 0x72 探针（报告 set-return-mechanism.md），
-                        // 拉帧疑似 ack 驱动：推一帧 → 仪表消费 → 再拉一帧。探针验证三件事：
-                        // 拉帧会不会续上、会话会不会活过约 11 秒、[0x71c] 会不会变 4（屏上出 SET 入口）。
-                        // 探路期间不以持续拉帧恢复（拉帧是我们喂出来的），只认重复 0x70。
+                        // 回家访问：握手和媒体协商已通过。构建 46 路 P：握手完成立刻补发
+                        // control 1（手机驱动启动镜像），让仪表走状态上报链、[0x71c] 变 4，
+                        // 屏上出 SET 入口（对标原作者：作者日志 04:58:25 有 control 1，
+                        // 05:03 照片证实会话能在 SET 入口屏上活几分钟、不用推视频）。
+                        // 注意：握手时仪表已自己发 0x10+0x70 启动过镜像（路 D），所以这次
+                        // control 1 走 configMirror 分支——状态 1 报不报、[0x71c] 变不变 4，
+                        // 是本次实测要回答的问题。探针同时关闭（见 homeWaitLoop）：干净测试，
+                        // 不靠视频保活。恢复判定不变：只认重复 0x70 后有拉帧跟进。
                         report(CWL("回家访问：已连接，等仪表按 SET 回 CarPlay"))
                         onHomeWait?(true)
                         lock.withLock {
@@ -728,7 +754,13 @@ final class ZeehoOutput {
                             homeWaitLoopStartedAt = ProcessInfo.processInfo.systemUptime
                             repeatMediaStarts = []
                         }
-                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（探针回应拉帧、不发 control 1），等原生主界面按 SET"))
+                        do {
+                            try connection.restartMirror()
+                            onLog(CWL("[回家访问] 已补发 control 1（路 P），等仪表上报状态 4（屏上出 SET 入口）"))
+                        } catch {
+                            onLog(CWL("[回家访问] 补发 control 1 失败：{1}，继续等拉帧", [String(describing: error.localizedDescription)]))
+                        }
+                        onLog(CWL("[回家访问] 已连接仪表，握手循环维持中（control 1 已发、探针关闭），等原生主界面按 SET"))
                         do {
                             try homeWaitLoop(size: size)
                         } catch {
