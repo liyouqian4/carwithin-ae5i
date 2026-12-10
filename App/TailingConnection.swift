@@ -42,7 +42,9 @@ final class TailingConnection: @unchecked Sendable {
     /// 媒体启动（0x70）到达回调：每次仪表发 0x70 都带上当前 uptime。
     /// 调用方（ZeehoOutput.Session）只在回家访问循环里用它——0x70 在握手时也会来一次，
     /// 调用方按时间过滤，只认循环开始后的“重复 0x70”。nil = 不通知（默认）。
-    private let onMediaStart: ((Double) -> Void)?
+    /// 注意是 var 不是 let：回调闭包捕获调用方的 Session，而 Session 在 init 完成前
+    /// 不能被捕获（构建 40 因此编译失败），所以 Session 先传 nil 构造，再在赋值后挂回调。
+    var onMediaStart: ((Double) -> Void)?
     private let condition = NSCondition()
     private var resources: [TailingSocket] = []
     private var timers: [DispatchSourceTimer] = []

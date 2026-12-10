@@ -216,12 +216,14 @@ final class ZeehoOutput {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
-            // connection 放最后建：onMediaStart 闭包捕获 self，必须等全部属性初始化完。
             // 回家访问与开局待命一样握手时先不发 control 1（defer），control 1 由恢复时补发。
             self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
                 profile: profile, phone: phone, onKeyEvent: onKeyEvent,
-                deferMirrorStart: standbyMode || homeWaitMode,
-                onMediaStart: { [weak self] at in self?.recordMediaStart(at: at) }, log: onLog)
+                deferMirrorStart: standbyMode || homeWaitMode, log: onLog)
+            // onMediaStart 回调必须在 connection 赋值后才挂：闭包捕获 self，而 init
+            // 未完成前不能捕获 self（构建 40 编译失败：used before being initialized）。
+            // 0x70 只在握手/投屏时才到，不可能在 init 返回前触发，所以这里挂是安全的。
+            self.connection.onMediaStart = { [weak self] at in self?.recordMediaStart(at: at) }
         }
 
         /// 0x70 到达（TailingConnection 回调，auxiliary 线程）：只记回家访问循环开始后的重复 0x70，
