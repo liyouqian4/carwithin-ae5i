@@ -2,7 +2,7 @@ import CoreBluetooth
 import Foundation
 import UserNotifications
 
-/// 车机蓝牙自动唤醒：绑定车机 BLE（CFMOTO-1332）后，上车蓝牙一连，
+/// 车机蓝牙自动唤醒：绑定车机 BLE（CFMOTO-1332 或 ZEEHO-b73faa）后，上车蓝牙一连，
 /// iOS 在后台把 App 叫起来，自动切车机 Wi-Fi、启动投屏，不用掏手机。
 ///
 /// 机制（iOS CoreBluetooth 后台状态恢复）：
@@ -24,10 +24,16 @@ final class ZeehoBLEWake: NSObject, CBCentralManagerDelegate {
 
     /// CoreBluetooth 状态恢复标识：创建 central 时传这个，冷启动才能收到 willRestoreState。
     static let restoreIdentifier = "zeeho-ble-wake"
-    /// 车机蓝牙名前缀（实测 CFMOTO-1332；ZEEHO-b73faa 是 Wi-Fi 名，不是蓝牙名）。
-    static let bikeNamePrefix = "CFMOTO-"
+    /// 车机蓝牙名前缀：CFMOTO- 是加密蓝牙钥匙（1332），ZEEHO- 是音乐蓝牙的 BLE 一侧（b73faa）。
+    /// 原作者 App 实测绑的是 ZEEHO-b73faa（日志 19:31:30–31：绑定后连接即触发唤醒）；
+    /// 1332 被系统占着、不广播，扫描页经常看不到，b73faa 看得见、连得上，更可靠。
+    /// 唤醒只要“连上”这个事件，不读数据，所以两台都能当唤醒源；已绑 1332 的不用重绑。
+    static let bikeNamePrefixes = ["CFMOTO-", "ZEEHO-"]
     /// 极核 BLE telemetry service（ZYNPG APK 反编译结论；广播里是否带它尚未真机确认）。
     static let zeehoService = CBUUID(string: "FFE0")
+    /// ZEEHO-b73faa 的 BLE 数据服务（nRF 实测连上后可见；广播里是 BCBC）。
+    /// 已连上的 b73faa 靠它找回——不广播时扫描看不到。
+    static let zeehoMusicService = CBUUID(string: "0000B555-D6D8-C7EC-BDF0-EAB1BFC6BCBC")
     /// 断开多久后的一次重连算“新的一程”（车子断电重开）：短于此时长的重连视为瞬断，
     /// 不清除“用户已退出”抑制。启发值，未真机验证。
     static let freshWakeDisconnectSeconds: TimeInterval = 30
@@ -136,7 +142,7 @@ final class ZeehoBLEWake: NSObject, CBCentralManagerDelegate {
         discoveredDevices = []
         scanPeripherals = [:]
         // 系统层已连上的（如 ZEEHO App 连着）：车机可能已停广播，用 retrieveConnectedPeripherals 找。
-        for peripheral in central.retrieveConnectedPeripherals(withServices: [Self.zeehoService]) {
+        for peripheral in central.retrieveConnectedPeripherals(withServices: [Self.zeehoService, Self.zeehoMusicService]) {
             addDiscovered(peripheral, rssi: 0, alreadyConnected: true, advertisedName: nil)
         }
         central.scanForPeripherals(withServices: nil,
@@ -186,9 +192,9 @@ final class ZeehoBLEWake: NSObject, CBCentralManagerDelegate {
     private func addDiscovered(_ peripheral: CBPeripheral, rssi: Int, alreadyConnected: Bool, advertisedName: String?) {
         let name = advertisedName ?? peripheral.name
         guard let name, !name.isEmpty else { return }
-        // 只认 CFMOTO- 开头的车机蓝牙；系统已连上的 FFE0 设备也列出
+        // 只认 CFMOTO-/ZEEHO- 开头的车机蓝牙；系统已连上的 FFE0/B555 设备也列出
         //（ZEEHO App 连着时车机不广播，名字以系统记录为准）。
-        guard name.hasPrefix(Self.bikeNamePrefix) || alreadyConnected else { return }
+        guard Self.bikeNamePrefixes.contains(where: name.hasPrefix) || alreadyConnected else { return }
         scanPeripherals[peripheral.identifier] = peripheral
         let device = DiscoveredDevice(identifier: peripheral.identifier, name: name, rssi: rssi,
                                       alreadyConnected: alreadyConnected)
@@ -278,9 +284,9 @@ final class ZeehoBLEWake: NSObject, CBCentralManagerDelegate {
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
             + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
         let advertisesZeeho = services.contains(Self.zeehoService)
-        // 名字是 CFMOTO- 开头，或广播里带 FFE0 服务：都算候选（名字以广播名为准）。
+        // 名字是 CFMOTO-/ZEEHO- 开头，或广播里带 FFE0 服务：都算候选（名字以广播名为准）。
         guard let name = advertisedName ?? peripheral.name,
-              name.hasPrefix(Self.bikeNamePrefix) || advertisesZeeho else { return }
+              Self.bikeNamePrefixes.contains(where: name.hasPrefix) || advertisesZeeho else { return }
         addDiscovered(peripheral, rssi: RSSI.intValue, alreadyConnected: false, advertisedName: advertisedName)
     }
 

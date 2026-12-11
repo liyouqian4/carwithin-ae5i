@@ -1136,7 +1136,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 20/30 分钟留一倍余量；相对之前整晚不关，半小时的后台耗电可忽略。
     /// 停掉后回来自动连：自停不设“用户已退出”抑制（抑制只在按 `*` 时设），
     /// 蓝牙唤醒一直留着；回来时车机蓝牙重连，断开超 30 秒算新的一程，
-    /// 会清掉 `*` 的抑制并自动启动投屏（前提是开着“车机蓝牙自动唤醒”且绑了 CFMOTO-1332）。
+    /// 会清掉 `*` 的抑制并自动启动投屏（前提是开着“车机蓝牙自动唤醒”且绑了车机蓝牙，CFMOTO-1332 或 ZEEHO-b73faa）。
     /// 实测依据（日志 3b83b654）：05:00 `*` 退出后 App 在后台活了 10 多个小时，
     /// 静音保活还自己反复恢复（15:15、15:20 两次），只等探针——必须有断电自停。
     private var autoStopTask: Task<Void, Never>?
@@ -2423,20 +2423,20 @@ extension ReceiverViewController {
                 })
             }
             rows.append(.guide(CWL("怎么用"), icon: ("info.circle.fill", Native.Color.ink2),
-                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 开头）。绑定后，上车通电、蓝牙一连，后台 App 自动启动投屏，不用掏手机。")))
+                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 或 ZEEHO- 开头）。绑定后，上车通电、蓝牙一连，后台 App 自动启动投屏，不用掏手机。")))
             rows.append(.guide(CWL("搜不到设备？"), icon: ("questionmark.circle.fill", Native.Color.ink2),
                 CWL("先退出极核 App 再扫：ZEEHO App 连着车机蓝牙时，车机可能不广播，扫不到。已绑过的设备不用扫，打开总开关后直接用系统记录重连。")))
             rows.append(.guide(CWL("强杀后台后"), icon: ("exclamationmark.triangle.fill", Native.Color.ink2),
                 CWL("iOS 不会为蓝牙事件拉起被划掉的 App：强杀后蓝牙唤醒失效，需手动打开一次 App，或配好快捷指令自动化兜底（见下）。")))
             rows.append(.guide(CWL("快捷指令自动化"), icon: ("bolt.fill", .systemYellow),
-                CWL("去 iPhone「快捷指令」→「自动化」→ 新建：触发条件选「蓝牙」连接车机蓝牙（CFMOTO- 开头）时，动作为「运行『启动极核 CarPlay』」（App 动作）或「打开 URL：zeeho-carplay://start」。配好后即使 App 被清理，上车连蓝牙也能前台拉起。")))
+                CWL("去 iPhone「快捷指令」→「自动化」→ 新建：触发条件选「蓝牙」连接车机蓝牙（CFMOTO- 或 ZEEHO- 开头）时，动作为「运行『启动极核 CarPlay』」（App 动作）或「打开 URL：zeeho-carplay://start」。配好后即使 App 被清理，上车连蓝牙也能前台拉起。")))
             rows.append(.guide(CWL("经典蓝牙触发"), icon: ("info.circle.fill", Native.Color.ink2),
                 CWL("没做：iOS 没有干净的系统 API 告诉 App“某台经典蓝牙设备连上了”，只有音频路由变化——那是任何音频设备切换都会触发的信号，分辨不出是不是车机，也唤不醒被结束的 App。")))
             return [SettingsSection(CWL("车机蓝牙自动唤醒"), footer: CWL("唤醒时不存、不传 Wi-Fi 密码：iOS 首次加入后已记住车机 Wi-Fi，唤醒只等自动加入；15 秒等不到就发通知提醒手动点启动。"), rows)]
         }
     }
 
-    /// 蓝牙扫描页：列出扫到的 CFMOTO-* 设备，点一下绑定。打开即开始扫，离开即停扫。
+    /// 蓝牙扫描页：列出扫到的 CFMOTO-*/ZEEHO-* 设备，点一下绑定。打开即开始扫，离开即停扫。
     fileprivate func bleWakeScanPage() -> SettingsPageController {
         let controller = page(CWL("扫描车机蓝牙")) { [unowned self] in
             var rows: [SettingsRow] = []
@@ -2455,7 +2455,7 @@ extension ReceiverViewController {
                     rows.append(row)
                 }
             }
-            return [SettingsSection(CWL("车机蓝牙"), footer: CWL("只列 CFMOTO- 开头的车机蓝牙（或广播里带 FFE0 服务的设备）。搜不到时先退出极核 App 再扫：ZEEHO App 连着蓝牙时车机可能不广播。已绑过的设备不用再扫，打开总开关后直接用系统记录重连。"), rows)]
+            return [SettingsSection(CWL("车机蓝牙"), footer: CWL("只列 CFMOTO-/ZEEHO- 开头的车机蓝牙（或广播里带 FFE0 服务的设备）。搜不到时先退出极核 App 再扫：ZEEHO App 连着蓝牙时车机可能不广播。已绑过的设备不用再扫，打开总开关后直接用系统记录重连。"), rows)]
         }
         controller.onAppear = { [unowned self] in
             ZeehoBLEWake.shared.onScanResults = { [weak self] in self?.reloadVisibleSettings() }
