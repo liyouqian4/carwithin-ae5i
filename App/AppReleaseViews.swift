@@ -138,7 +138,7 @@ struct ReleaseHistoryView: View {
                                 Text(CWL("当前安装")).foregroundStyle(.secondary).font(.caption)
                             }
                             if release.tag_name == latestTag {
-                                Text(CWL("最新发布")).foregroundStyle(.blue).font(.caption)
+                                Text(CWL("最新发布")).foregroundStyle(Color.nativeTint).font(.caption)
                             }
                         }
                         if let date = release.published_at {
@@ -231,7 +231,7 @@ struct ReleaseDetailView: View {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(status, systemImage: automatic ? "arrow.down.circle" : "info.circle")
-                        .font(.subheadline.weight(.medium)).foregroundStyle(.blue)
+                        .font(.subheadline.weight(.medium)).foregroundStyle(Color.nativeTint)
                     Text("CarWithin \(release.version)").font(.title2.bold())
                     if let update = release.update {
                         Text(CWL("发布构建 {1}", [String(describing: update.build)])).font(.subheadline).foregroundStyle(.secondary)
@@ -255,7 +255,7 @@ struct ReleaseDetailView: View {
             .frame(maxWidth: 720, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background(Color.nativeCanvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 10) {
                 if !supportedOS {
@@ -270,11 +270,11 @@ struct ReleaseDetailView: View {
                     Button(CWL("下次再说")) {
                         AppUpdatePolicy().snooze()
                         finish()
-                    }.buttonStyle(ReleaseActionStyle(kind: .secondary))
+                    }.buttonStyle(NativeSecondaryButtonStyle())
                     Button(CWL("此版本不再提醒")) {
                         AppUpdatePolicy().ignore(release)
                         finish()
-                    }.buttonStyle(ReleaseActionStyle(kind: .outline))
+                    }.buttonStyle(NativeSecondaryButtonStyle())
                 }
             }
             .padding(.horizontal, 24)
@@ -282,7 +282,7 @@ struct ReleaseDetailView: View {
             .padding(.bottom, 12)
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(Color.nativeCanvas)
             .overlay(alignment: .top) { Divider() }
         }
         .navigationTitle(automatic ? CWL("版本更新") : CWL("版本详情"))
@@ -301,31 +301,6 @@ struct ReleaseDetailView: View {
 
     private func finish() {
         if let close { close() } else { dismiss() }
-    }
-}
-
-/// Keep all release actions consistent across OS versions and download states.
-private struct ReleaseActionStyle: ButtonStyle {
-    enum Kind { case primary, secondary, outline }
-    let kind: Kind
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 50)
-            .foregroundStyle(kind == .primary ? Color.white : kind == .secondary ? Color.blue : Color.secondary)
-            .background(kind == .primary ? Color.blue : kind == .secondary ? Color.blue.opacity(0.1) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                if kind == .outline {
-                    RoundedRectangle(cornerRadius: 14).strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 14))
-            .opacity(configuration.isPressed ? 0.65 : 1)
     }
 }
 
@@ -348,14 +323,14 @@ private struct ReleaseDownloadView: View {
                     Text(CWL("正在下载 {1}%", [String(describing: Int(progress * 100))])).font(.subheadline)
                 } else { ProgressView(CWL("正在连接下载…")) }
                 Button(CWL("取消下载"), role: .cancel) { download.cancel() }
-                    .buttonStyle(ReleaseActionStyle(kind: .outline))
+                    .buttonStyle(NativeSecondaryButtonStyle())
             } else if let file = download.file {
                 Button { sharing = true } label: {
                     Label(CWL("打开或分享 IPA"), systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
-                }.buttonStyle(ReleaseActionStyle(kind: .primary))
+                }.buttonStyle(NativePrimaryButtonStyle())
                 Button { exporting = true } label: {
                     Label(CWL("保存到文件"), systemImage: "folder").frame(maxWidth: .infinity)
-                }.buttonStyle(ReleaseActionStyle(kind: .secondary))
+                }.buttonStyle(NativeSecondaryButtonStyle())
                 Text(CWL("下载完成 · {1}", [String(describing: file.lastPathComponent)]))
                     .font(.caption).foregroundStyle(.secondary)
                 if download.asset.sha256 == nil {
@@ -372,12 +347,12 @@ private struct ReleaseDownloadView: View {
                     Label(CWL("下载此版本 · {1}", [String(describing: ByteCountFormatter.string(fromByteCount: download.asset.size, countStyle: .file))]),
                           systemImage: "arrow.down.circle")
                         .frame(maxWidth: .infinity)
-                }.buttonStyle(ReleaseActionStyle(kind: .primary))
+                }.buttonStyle(NativePrimaryButtonStyle())
                 Text(CWL("IPA 需自行签名安装；下载后可分享给签名工具或保存到文件。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error = download.error {
-                Text(error).foregroundStyle(.red).font(.footnote)
+                Text(error).foregroundStyle(Color(uiColor: Native.Color.error)).font(.footnote)
             }
         }
         .sheet(isPresented: $sharing) {
@@ -464,7 +439,7 @@ private struct ReleaseNotesView: View {
                 if block.code {
                     Text(block.text).font(.system(.footnote, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(12).background(Color.nativeWell, in: RoundedRectangle(cornerRadius: 24))
                 } else {
                     Text(.init(block.text))
                         .font(block.heading > 0 ? .headline : .body)

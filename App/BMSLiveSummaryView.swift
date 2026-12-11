@@ -18,7 +18,7 @@ final class BMSLiveSummaryView: UIView {
             let row = UIStackView(); row.spacing = 8; row.distribution = .fillEqually
             for field in fields[offset..<min(offset + 2, fields.count)] {
                 let label = UILabel(); label.text = field.title
-                label.font = .preferredFont(forTextStyle: .caption1); label.textColor = .secondaryLabel
+                label.font = .preferredFont(forTextStyle: .caption1); label.textColor = Native.Color.ink2
                 label.adjustsFontForContentSizeCategory = true; label.numberOfLines = 0
                 let value = UILabel(); value.text = "--"; value.font = .preferredFont(forTextStyle: .title3)
                 value.adjustsFontForContentSizeCategory = true; value.numberOfLines = 0
@@ -27,7 +27,7 @@ final class BMSLiveSummaryView: UIView {
                 tile.axis = .vertical; tile.spacing = 4
                 tile.isLayoutMarginsRelativeArrangement = true
                 tile.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
-                tile.backgroundColor = .tertiarySystemFill; tile.layer.cornerRadius = 12
+                Native.glass(tile, radius: Native.Radius.tile)
                 tile.isAccessibilityElement = true; tile.accessibilityLabel = field.title
                 values[field] = value; tiles[field] = tile; row.addArrangedSubview(tile)
             }
@@ -63,7 +63,7 @@ final class BMSLiveSummaryView: UIView {
         for (field, label) in values {
             let text = reading.map { field.text($0).replacingOccurrences(of: "压差 ", with: "") } ?? "--"
             label.text = text
-            label.textColor = reading == nil ? .secondaryLabel : .label
+            label.textColor = reading == nil ? Native.Color.ink2 : Native.Color.ink
             tiles[field]?.accessibilityValue = reading == nil ? "没有实时数据" : text
         }
     }

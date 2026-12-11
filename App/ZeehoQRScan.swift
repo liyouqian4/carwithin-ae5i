@@ -218,7 +218,7 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         let frame = UIView()
         frame.layer.borderColor = UIColor.white.cgColor
         frame.layer.borderWidth = 2
-        frame.layer.cornerRadius = 12
+        frame.layer.cornerRadius = Native.Radius.ribbon
         frame.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(frame)
         statusLabel.textColor = .white
@@ -229,7 +229,8 @@ final class ZeehoQRScannerViewController: UIViewController, AVCaptureMetadataOut
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusLabel)
         // 相机对不上焦时的备用路：先用系统相机拍一张仪表二维码照片，再从相册选它识别。
-        let albumButton = UIButton(configuration: .filled())
+        let albumButton = UIButton()
+        Native.secondaryButton(albumButton)
         albumButton.setTitle(CWL("从相册选择二维码"), for: .normal)
         albumButton.addAction(UIAction { [weak self] _ in self?.presentPhotoPicker() }, for: .touchUpInside)
         albumButton.translatesAutoresizingMaskIntoConstraints = false

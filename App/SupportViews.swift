@@ -68,12 +68,70 @@ enum DeveloperSupport {
 
     static func color(for tier: Int) -> UIColor {
         switch tier {
-        case 5: return UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.94, green: 0.76, blue: 0.36, alpha: 1) : UIColor(red: 0.48, green: 0.32, blue: 0.04, alpha: 1) }
-        case 4: return UIColor { $0.userInterfaceStyle == .dark ? .systemPurple : UIColor(red: 0.49, green: 0.23, blue: 0.68, alpha: 1) }
-        case 3: return .systemBlue
-        case 2: return UIColor { $0.userInterfaceStyle == .dark ? .systemGreen : UIColor(red: 0.12, green: 0.43, blue: 0.23, alpha: 1) }
-        default: return .label
+        case 5: return Native.Color.tint
+        default: return Native.Color.ink
         }
+    }
+}
+
+/// Native 分组头：15/600 ink2 标签（SettingsUI 的 SettingsPageController 同款）。
+private func nativeSectionHeader(_ text: String?) -> UIView? {
+    guard let text else { return nil }
+    let label = UILabel()
+    label.text = text
+    label.font = Native.Font.label
+    label.textColor = Native.Color.ink2
+    let container = UIView()
+    container.addSubview(label)
+    label.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Native.Space.pageList + Native.Space.panelPad),
+        label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Native.Space.pageList),
+        label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+    ])
+    return container
+}
+
+/// Native 分组尾：15/400 ink2 说明（SettingsUI 同款）。
+private func nativeSectionFooter(_ text: String?) -> UIView? {
+    guard let text else { return nil }
+    let label = UILabel()
+    label.text = text
+    label.font = UIFontMetrics.default.scaledFont(for: Native.Font.subline)
+    label.textColor = Native.Color.ink2
+    label.numberOfLines = 0
+    let container = UIView()
+    container.addSubview(label)
+    label.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Native.Space.pageList + Native.Space.panelPad),
+        label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Native.Space.pageList),
+        label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+        label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+    ])
+    return container
+}
+
+/// Native 列表行：玻璃分组底 + well 选中底 + 非末行分隔线（SettingsUI 同款）。
+private func styleNativeCell(_ cell: UITableViewCell, row: Int, rowCount: Int) {
+    cell.backgroundColor = .clear
+    cell.tintColor = Native.Color.tint
+    cell.layoutMargins = UIEdgeInsets(top: 8, left: Native.Space.pageList + Native.Space.panelPad,
+                                      bottom: 8, right: Native.Space.pageList + Native.Space.panelPad)
+    let position: Native.SectionPosition = rowCount == 1 ? .single
+        : row == 0 ? .top : row == rowCount - 1 ? .bottom : .middle
+    cell.backgroundView = Native.sectionBackground(position: position)
+    let selectedBackground = Native.sectionBackground(position: position)
+    selectedBackground.backgroundColor = Native.Color.well
+    cell.selectedBackgroundView = selectedBackground
+    if row < rowCount - 1 {
+        let line = Native.hairline()
+        cell.contentView.addSubview(line)
+        NSLayoutConstraint.activate([
+            line.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: Native.Space.pageList + 60),
+            line.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -Native.Space.pageList),
+            line.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
+        ])
     }
 }
 
@@ -83,19 +141,21 @@ final class ContributionsViewController: UITableViewController {
     private var groups: [(tier: Int, people: [SupporterDirectory.Supporter])] = []
     private var directory: SupporterDirectory? { store.directory }
 
-    init() { super.init(style: .insetGrouped); title = CWL("赞赏与支持") }
+    init() { super.init(style: .plain); title = CWL("赞赏与支持") }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { refreshTask?.cancel() }
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        tableView.backgroundColor = Native.Color.canvas
+        tableView.backgroundView = Native.AtmosphereView()
+        tableView.separatorStyle = .none
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "info.circle"), style: .plain,
                                                            target: self, action: #selector(showInformation))
         navigationItem.rightBarButtonItem?.accessibilityLabel = CWL("名单说明")
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 56
-        tableView.cellLayoutMarginsFollowReadableWidth = true
         refreshControl = UIRefreshControl()
         refreshControl?.addTarget(self, action: #selector(refreshDirectory), for: .valueChanged)
         rebuild()
@@ -123,19 +183,25 @@ final class ContributionsViewController: UITableViewController {
         if section == 1 { return max(1, directory?.appContributors.count ?? 0) }
         return 1
     }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         switch section {
-        case 1: return CWL("开发与测试贡献")
-        case 2: return CWL("感谢赞赏支持")
+        case 1: return nativeSectionHeader(CWL("开发与测试贡献"))
+        case 2: return nativeSectionHeader(CWL("感谢赞赏支持"))
         default: return nil
         }
     }
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        if section == 2 { return CWL("作者旗下多个项目共用这份赞赏名单，感谢大家对开发与维护的支持。") }
+    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        section == 1 || section == 2 ? 40 : Native.Space.panelGap
+    }
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        if section == 2 { return nativeSectionFooter(CWL("作者旗下多个项目共用这份赞赏名单，感谢大家对开发与维护的支持。")) }
         if section == 3 {
-            return CWL("名单更新于 {1}。昵称有误、漏登或需要匿名、移除，可通过邮箱联系作者。", [directory?.updatedAt ?? "—"])
+            return nativeSectionFooter(CWL("名单更新于 {1}。昵称有误、漏登或需要匿名、移除，可通过邮箱联系作者。", [directory?.updatedAt ?? "—"]))
         }
         return nil
+    }
+    override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        section == 2 || section == 3 ? UITableView.automaticDimension : 0.01
     }
 
     private func namesCell() -> UITableViewCell {
@@ -164,15 +230,16 @@ final class ContributionsViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let section = indexPath.section
-        if section == 2 { return namesCell() }
+        if section == 2 { let cell = namesCell(); styleNativeCell(cell, row: 0, rowCount: 1); return cell }
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
+        styleNativeCell(cell, row: indexPath.row, rowCount: section == 1 ? max(1, directory?.appContributors.count ?? 0) : 1)
         var content = cell.defaultContentConfiguration()
         content.textProperties.numberOfLines = 0
         content.secondaryTextProperties.numberOfLines = 0
         if section == 0 {
             content.image = UIImage(systemName: "heart.circle.fill")
-            content.imageProperties.tintColor = .systemOrange
+            content.imageProperties.tintColor = Native.Color.tint
             content.text = CWL("感谢每一位同行者")
             content.textProperties.font = .preferredFont(forTextStyle: .headline)
             content.secondaryText = CWL("一起让更多车型用上 CarPlay。感谢大家的代码、适配测试、资料与赞赏支持。")
@@ -181,7 +248,7 @@ final class ContributionsViewController: UITableViewController {
             if people.isEmpty {
                 content.text = CWL("致谢名单持续整理中")
                 content.secondaryText = CWL("感谢帮助优化代码、适配车型、实车测试和提供资料的朋友。")
-                content.textProperties.color = .secondaryLabel
+                content.textProperties.color = Native.Color.ink2
             } else {
                 let person = people[indexPath.row]
                 if person.github != nil { cell.accessoryType = .disclosureIndicator; cell.selectionStyle = .default }
@@ -192,7 +259,7 @@ final class ContributionsViewController: UITableViewController {
             content.text = CWL("联系作者")
             content.secondaryText = DeveloperSupport.email
             content.image = UIImage(systemName: "envelope")
-            content.imageProperties.tintColor = .systemBlue
+            content.imageProperties.tintColor = Native.Color.ink2
             cell.accessoryType = .disclosureIndicator; cell.selectionStyle = .default
         }
         cell.contentConfiguration = content
@@ -210,53 +277,63 @@ final class ContributionsViewController: UITableViewController {
 
 final class SupportInformationViewController: UITableViewController {
     private let rules: [(String, String, String, UIColor)] = [
-        (CWL("展示昵称"), CWL("优先使用备注昵称。未备注时，微信使用赞赏昵称，支付宝使用脱敏姓名。"), "person.text.rectangle", .systemBlue),
-        (CWL("匿名或不上名单"), CWL("备注「匿名」隐藏昵称；备注「不上名单」不展示。也可通过邮件修改或移除。"), "hand.raised.fill", .systemTeal),
-        (CWL("累计与颜色"), CWL("昵称颜色按累计赞赏金额区分，仅用于表达感谢，不展示具体金额。"), "paintpalette.fill", .systemPurple)
+        (CWL("展示昵称"), CWL("优先使用备注昵称。未备注时，微信使用赞赏昵称，支付宝使用脱敏姓名。"), "person.text.rectangle", Native.Color.ink2),
+        (CWL("匿名或不上名单"), CWL("备注「匿名」隐藏昵称；备注「不上名单」不展示。也可通过邮件修改或移除。"), "hand.raised.fill", Native.Color.ink2),
+        (CWL("累计与颜色"), CWL("昵称颜色按累计赞赏金额区分，仅用于表达感谢，不展示具体金额。"), "paintpalette.fill", Native.Color.ink2)
     ]
-    init() { super.init(style: .insetGrouped); title = CWL("名单说明") }
+    init() { super.init(style: .plain); title = CWL("名单说明") }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override func viewDidLoad() {
         super.viewDidLoad()
+        tableView.backgroundColor = Native.Color.canvas
+        tableView.backgroundView = Native.AtmosphereView()
+        tableView.separatorStyle = .none
         navigationItem.largeTitleDisplayMode = .never
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 100
     }
     override func numberOfSections(in tableView: UITableView) -> Int { 3 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { section == 1 ? rules.count : 1 }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        section == 1 ? CWL("昵称与展示") : section == 2 ? CWL("修改、补登与核对") : nil
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        section == 1 ? nativeSectionHeader(CWL("昵称与展示")) : section == 2 ? nativeSectionHeader(CWL("修改、补登与核对")) : nil
     }
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        if section == 1 { return CWL("赞赏自愿，不影响软件使用或适配安排。") }
-        if section == 2 { return CWL("名单定期整理；离线设备可能稍后同步。") }
+    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        section == 1 || section == 2 ? 40 : Native.Space.panelGap
+    }
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        if section == 1 { return nativeSectionFooter(CWL("赞赏自愿，不影响软件使用或适配安排。")) }
+        if section == 2 { return nativeSectionFooter(CWL("名单定期整理；离线设备可能稍后同步。")) }
         return nil
+    }
+    override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        section == 1 || section == 2 ? UITableView.automaticDimension : 0.01
     }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
+        styleNativeCell(cell, row: indexPath.row, rowCount: indexPath.section == 1 ? rules.count : 1)
         if indexPath.section == 2 {
             let note = UILabel()
             note.text = CWL("请说明当前昵称和修改内容。漏登、累计有误或需要合并时，可提供支付截图或订单号，并遮挡无关信息。")
-            note.font = .preferredFont(forTextStyle: .subheadline); note.textColor = .secondaryLabel
+            note.font = .preferredFont(forTextStyle: .subheadline); note.textColor = Native.Color.ink2
             note.numberOfLines = 0; note.adjustsFontForContentSizeCategory = true
             let address = UILabel(); address.text = DeveloperSupport.email
             address.font = .preferredFont(forTextStyle: .headline); address.adjustsFontForContentSizeCategory = true
-            address.textColor = .label
-            var sendConfig = UIButton.Configuration.tinted()
-            sendConfig.title = CWL("发送邮件"); sendConfig.image = UIImage(systemName: "envelope")
-            sendConfig.imagePadding = 6; sendConfig.cornerStyle = .capsule
-            let send = UIButton(configuration: sendConfig, primaryAction: UIAction { [weak self] _ in
+            address.textColor = Native.Color.ink
+            let send = UIButton(primaryAction: UIAction { [weak self] _ in
                 guard let self else { return }; DeveloperSupport.composeEmail(from: self)
             })
-            var copyConfig = UIButton.Configuration.gray()
-            copyConfig.title = CWL("复制邮箱"); copyConfig.image = UIImage(systemName: "doc.on.doc")
-            copyConfig.imagePadding = 6; copyConfig.cornerStyle = .capsule
-            let copy = UIButton(configuration: copyConfig, primaryAction: UIAction { [weak self] _ in
+            Native.secondaryButton(send)
+            send.setTitle(CWL("发送邮件"), for: .normal)
+            send.setImage(UIImage(systemName: "envelope"), for: .normal)
+            let copy = UIButton(primaryAction: UIAction { [weak self] _ in
                 UIPasteboard.general.string = DeveloperSupport.email
                 let alert = UIAlertController(title: CWL("已复制邮箱"), message: DeveloperSupport.email, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: CWL("好"), style: .default)); self?.present(alert, animated: true)
             })
+            Native.secondaryButton(copy)
+            copy.setTitle(CWL("复制邮箱"), for: .normal)
+            copy.setImage(UIImage(systemName: "doc.on.doc"), for: .normal)
             let buttons = UIStackView(arrangedSubviews: [send, copy])
             buttons.axis = .horizontal; buttons.spacing = 10; buttons.distribution = .fillEqually
             send.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
@@ -275,14 +352,14 @@ final class SupportInformationViewController: UITableViewController {
         content.textProperties.font = .preferredFont(forTextStyle: .headline)
         content.textProperties.numberOfLines = 0
         content.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.color = Native.Color.ink2
         content.secondaryTextProperties.numberOfLines = 0
         content.textToSecondaryTextVerticalPadding = 6
         content.directionalLayoutMargins.top = 16; content.directionalLayoutMargins.bottom = 16
         if indexPath.section == 0 {
             content.text = CWL("每一份支持，都值得感谢")
             content.secondaryText = CWL("这份名单由作者旗下多个项目共用，感谢你帮助项目持续改进。")
-            content.image = SettingsIcon.image("heart.fill", .systemOrange)
+            content.image = SettingsIcon.image("heart.fill", Native.Color.tint)
         } else {
             let rule = rules[indexPath.row]
             content.text = rule.0; content.secondaryText = rule.1
@@ -303,13 +380,16 @@ final class DeveloperSupportViewController: UITableViewController {
 
     init(openAlipayOnEntry: Bool = true) {
         self.openAlipayOnEntry = openAlipayOnEntry
-        super.init(style: .insetGrouped)
+        super.init(style: .plain)
         title = CWL("请我喝杯咖啡")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { refreshTask?.cancel() }
     override func viewDidLoad() {
         super.viewDidLoad()
+        tableView.backgroundColor = Native.Color.canvas
+        tableView.backgroundView = Native.AtmosphereView()
+        tableView.separatorStyle = .none
         navigationItem.largeTitleDisplayMode = .never
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 180
@@ -333,11 +413,17 @@ final class DeveloperSupportViewController: UITableViewController {
     @objc private func showInformation() { navigationController?.pushViewController(SupportInformationViewController(), animated: true) }
     override func numberOfSections(in tableView: UITableView) -> Int { 3 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { 1 }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        section == 2 ? CWL("感谢赞赏支持") : nil
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        section == 2 ? nativeSectionHeader(CWL("感谢赞赏支持")) : nil
     }
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        section == 2 ? CWL("作者旗下多个项目共用这份赞赏名单，感谢大家对开发与维护的支持。") : nil
+    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        section == 2 ? 40 : Native.Space.panelGap
+    }
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        section == 2 ? nativeSectionFooter(CWL("作者旗下多个项目共用这份赞赏名单，感谢大家对开发与维护的支持。")) : nil
+    }
+    override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        section == 2 ? UITableView.automaticDimension : 0.01
     }
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
@@ -347,6 +433,13 @@ final class DeveloperSupportViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
+        cell.tintColor = Native.Color.tint
+        if indexPath.section == 1 {
+            // 付款卡片本身就是玻璃小块，行底不另套面板
+            cell.backgroundColor = .clear
+        } else {
+            styleNativeCell(cell, row: indexPath.row, rowCount: 1)
+        }
         if indexPath.section == 0 {
             var content = cell.defaultContentConfiguration()
             content.text = CWL("感谢你对开发与维护的支持")
@@ -378,16 +471,14 @@ final class DeveloperSupportViewController: UITableViewController {
 
     private func paymentCard(wechat: Bool) -> UIView {
         let card = UIView()
-        card.backgroundColor = .secondarySystemGroupedBackground
-        card.layer.cornerRadius = 20; card.layer.cornerCurve = .continuous
-        let color: UIColor = wechat ? .systemGreen : .systemBlue
+        Native.glass(card, radius: Native.Radius.tile)
         let title = UILabel()
         title.text = wechat ? CWL("微信赞赏") : CWL("支付宝")
         title.font = .preferredFont(forTextStyle: .headline); title.adjustsFontForContentSizeCategory = true
         title.textAlignment = .center; title.numberOfLines = 0
         let image = UIImageView(image: UIImage(named: wechat ? "support-wechat.png" : "support-alipay.png"))
         image.contentMode = .scaleAspectFit; image.backgroundColor = .white
-        image.layer.cornerRadius = 12; image.clipsToBounds = true
+        image.layer.cornerRadius = Native.Radius.ribbon; image.clipsToBounds = true
         image.translatesAutoresizingMaskIntoConstraints = false
         image.heightAnchor.constraint(equalTo: image.widthAnchor).isActive = true
         image.isAccessibilityElement = true
@@ -403,19 +494,12 @@ final class DeveloperSupportViewController: UITableViewController {
             image.addGestureRecognizer(hold)
         }
         image.addGestureRecognizer(tap)
-        var configuration = UIButton.Configuration.tinted()
-        configuration.title = wechat ? CWL("保存赞赏码") : CWL("打开支付宝")
-        configuration.image = UIImage(systemName: wechat ? "arrow.down.to.line" : "arrow.up.right")
-        configuration.imagePadding = 5
-        configuration.baseForegroundColor = color
-        configuration.baseBackgroundColor = color
-        configuration.cornerStyle = .capsule
-        configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var result = incoming; result.font = UIFont.preferredFont(forTextStyle: .subheadline); return result
-        }
-        let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
+        let button = UIButton(primaryAction: UIAction { [weak self] _ in
             if wechat { self?.saveQRCode() } else { self?.openAlipay() }
         })
+        Native.secondaryButton(button)
+        button.setTitle(wechat ? CWL("保存赞赏码") : CWL("打开支付宝"), for: .normal)
+        button.setImage(UIImage(systemName: wechat ? "arrow.down.to.line" : "arrow.up.right"), for: .normal)
         button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         let stack = UIStackView(arrangedSubviews: [title, image, button])
         stack.axis = .vertical; stack.spacing = 12; stack.translatesAutoresizingMaskIntoConstraints = false

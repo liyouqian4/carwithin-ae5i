@@ -1015,7 +1015,18 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
   3. `App/CarPlayControls.swift`：`exitCasting` 的注释去掉“`*` 短按”说法（已不是短按默认），纯注释改动。
   4. 扫掉残留注释（纯注释，无行为变化）：`App/ZeehoKeyTranslator.swift` 的 init 参数注释与 `handleCustomLeftButton` 注释还写着“短按退出投屏”；`App/NativeReceiver.swift` 的 `onExitCastingRequested` 注释与 `press()` 拦截注释同理。`exitCasting` 本身保留（设置里仍可选），待命画面与 home-wait 也不删（App 内待命开关仍可进）——构建 48 只改默认，不动结构。
 - 待朋友实测：装构建 48，进 CarPlay，短按 BACK 应只做 CarPlay 内返回，不再拉起手机设置页；短按 `*` 应接听/挂断电话（来电时接听，通话中挂断），长按 `*` 仍唤醒 Siri。
-- 状态：本地已改，未推——2026-12-10 05:47 推送审批被用户拒绝，构建 48 尚未进仓库、CI 未跑。
+- 状态：已推 2026-12-10（commit 7e70292）；CI 运行 #48 成功（run ID 48562870954）：产物 CarWithin-AE5i-unsigned-r48-7e70292，2,288,474 字节（约 2.18 MB），SHA-256 c3538e79e61504ddb90a1a7e39b30ba6532fae15410ce2686c02974ba2888579（artifacts API digest 核实）；待朋友实测。
+
+### Native 风格重构（2026-12-10 晚，用户指定，本地进行中，未推）
+
+- 风格来源：https://stringers.io/styles/cards/native.md（Native，iOS 当代自带风：暖白画布 + 顶部冷雾与暖光、磨砂玻璃面板、系统字体、特大中等字重数字、一处琥珀色）；参考图 https://stringers.io/styles/refs/native.jpg（四屏日光应用）。
+- `DESIGN.md`（项目根目录）：风格的提炼版（非原文转载，含完整 token 数值与本项目落点表）。
+- `App/DesignTokens.swift`（新建，统一 token）：颜色（浅/深动态）、字号、圆角（8/24/26/28）、间距、玻璃面板、主/次按钮、44pt 工具栏圆钮、透明顶栏、氛围背景（冷雾 + 暖光）、列表分组玻璃底、0.5pt 细线；另含 SwiftUI 颜色与按钮样式。
+- 主屏（ReceiverViewController）：画布暖白 + 氛围背景；顶栏透明，设置钮改 44pt 玻璃圆；标题 34pt 粗；状态点与图标改琥珀；hero 面板与连接卡片改 26pt 玻璃；启动按钮改唯一主按钮（glow 填充、墨字）；扫码/全屏等改主/次胶囊；日志改 well 底 24pt 圆角；控制条改玻璃胶囊墨字形；设置页改大标题 + 透明顶栏。
+- 设置页（SettingsUI）：彩色图标块改裸字形 ink-2；insetGrouped 改 plain + 画布 + 氛围底；每组一块 26pt 玻璃面板，行 54/66pt，分隔线左缩进 60pt，行尾值等宽数字；分组头 15/600 ink-2；删除红改 error 色；无图标动作行改墨字。
+- 次要界面已改完并核对：SupportViews、AppReleaseViews、BMS 各视图、扫码、字段顺序，同一套 token；12 个文件相对 fork/main 共 +1086/-221 行；grep 已确认 12 个文件无 systemBlue/Green/Orange/Teal/Purple、grouped 背景、insetGrouped 残留。AppReleaseViews 的描边按钮并入玻璃胶囊次按钮（规范无描边按钮）；BMS 趋势图注“蓝线”改“琥珀线”。
+- 未改行为：全部按钮、开关、菜单、扫码、投屏、日志、画中画、按键映射的触发与数据流原样保留。车机内 CarPlay 车辆按钮图标（蓝渐变）不在手机界面改动范围内，未动。
+- 状态：本地未推，未编译验证（本机无 Xcode，须走 CI）；不与构建 48 混推。待用户点头后推构建 49 走 CI。
 
 ### 待确认（需真机验证）
 

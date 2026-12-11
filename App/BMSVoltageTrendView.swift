@@ -90,7 +90,7 @@ final class BMSVoltageTrendView: UIView, UIGestureRecognizerDelegate {
     override func draw(_ rect: CGRect) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: UIColor.secondaryLabel]
+            .foregroundColor: Native.Color.ink2]
         guard let first = points.first, let last = points.last,
               let minimum = points.map(\.lowerVoltage).min(), let maximum = points.map(\.upperVoltage).max() else {
             (CWL("收到数据后显示电压趋势") as NSString).draw(at: CGPoint(x: 8, y: 80), withAttributes: attributes)
@@ -129,21 +129,21 @@ final class BMSVoltageTrendView: UIView, UIGestureRecognizerDelegate {
                 let range = UIBezierPath()
                 range.move(to: CGPoint(x: position.x, y: y(point.lowerVoltage)))
                 range.addLine(to: CGPoint(x: position.x, y: y(point.upperVoltage)))
-                UIColor.systemBlue.withAlphaComponent(0.35).setStroke()
+                Native.Color.tint.withAlphaComponent(0.35).setStroke()
                 range.lineWidth = min(6, max(2, area.width / CGFloat(points.count) * 0.35))
                 range.lineCapStyle = .round
                 range.stroke()
             }
             previous = point
         }
-        UIColor.systemBlue.setStroke(); path.lineWidth = 2; path.stroke()
-        UIColor.systemBlue.setFill()
+        Native.Color.tint.setStroke(); path.lineWidth = 2; path.stroke()
+        Native.Color.tint.setFill()
         UIBezierPath(ovalIn: CGRect(x: x(last.latestElapsed) - 2.5, y: y(last.voltage) - 2.5, width: 5, height: 5)).fill()
         if let point = points.first(where: { $0.elapsed == selectedElapsed }) {
             let cursor = UIBezierPath()
             cursor.move(to: CGPoint(x: x(point.latestElapsed), y: area.minY))
             cursor.addLine(to: CGPoint(x: x(point.latestElapsed), y: area.maxY))
-            UIColor.label.withAlphaComponent(0.5).setStroke(); cursor.lineWidth = 1; cursor.stroke()
+            Native.Color.ink.withAlphaComponent(0.5).setStroke(); cursor.lineWidth = 1; cursor.stroke()
             let detail = point.minimumVoltage == nil
                 ? String(format: "第 %.0f 秒 · 抽样 %.2f V", point.elapsed, point.voltage)
                 : String(format: "%.0f–%.0f 秒 · 最低 %.2f V · 最高 %.2f V\n最新 %.2f V", point.elapsed,
@@ -158,7 +158,7 @@ final class BMSVoltageTrendView: UIView, UIGestureRecognizerDelegate {
         let start = elapsedLabel(first.elapsed), end = elapsedLabel(last.latestElapsed)
         start.draw(at: CGPoint(x: area.minX, y: area.maxY + 5), withAttributes: attributes)
         end.draw(at: CGPoint(x: max(area.minX, area.maxX - end.size(withAttributes: attributes).width), y: area.maxY + 5), withAttributes: attributes)
-        let note = hasExtrema ? "蓝线：区间最新电压 · 竖条：最低至最高" : "旧记录仅保存抽样，无法补回瞬时压降"
+        let note = hasExtrema ? "琥珀线：区间最新电压 · 竖条：最低至最高" : "旧记录仅保存抽样，无法补回瞬时压降"
         (note as NSString).draw(in: CGRect(x: 4, y: bounds.height - 22, width: bounds.width - 8, height: 20), withAttributes: attributes)
     }
 }

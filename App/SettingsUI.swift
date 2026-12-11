@@ -24,7 +24,7 @@ final class ChoiceMenu: UIControl {
                                       withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote, scale: .small))
         configuration.imagePlacement = .trailing; configuration.imagePadding = 4
         configuration.titleLineBreakMode = .byTruncatingTail
-        configuration.baseForegroundColor = .secondaryLabel
+        configuration.baseForegroundColor = Native.Color.ink2
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 0)
         button.configuration = configuration
         button.titleLabel?.numberOfLines = 1
@@ -93,20 +93,21 @@ final class StatusLabel: UILabel {
     }
 }
 
-/// Rounded, colored icon tiles in the style of the iOS Settings app.
+/// Native 风格的行首图标：裸字形，不用彩色图标块。
+/// 18pt 字形、中等笔画，居中在 30pt 列里，ink-2。颜色参数只为兼容旧调用方，不再使用。
 enum SettingsIcon {
     private static var cache: [String: UIImage] = [:]
     static func image(_ symbol: String, _ color: UIColor) -> UIImage {
-        let key = "\(symbol)|\(color.description)"
+        let key = "\(symbol)|\(UITraitCollection.current.userInterfaceStyle.rawValue)"
         if let cached = cache[key] { return cached }
-        let size = CGSize(width: 29, height: 29)
+        let size = CGSize(width: 30, height: 30)
+        let configuration = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
         let image = UIGraphicsImageRenderer(size: size).image { _ in
-            color.setFill()
-            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 7).fill()
-            let configuration = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-            if let glyph = UIImage(systemName: symbol, withConfiguration: configuration)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
-                let fitted = glyph.size.width > 22 ? CGSize(width: 22, height: glyph.size.height * 22 / glyph.size.width) : glyph.size
-                glyph.draw(in: CGRect(x: (size.width - fitted.width) / 2, y: (size.height - fitted.height) / 2, width: fitted.width, height: fitted.height))
+            if let glyph = UIImage(systemName: symbol, withConfiguration: configuration)?
+                .withTintColor(Native.Color.ink2, renderingMode: .alwaysOriginal) {
+                glyph.draw(in: CGRect(x: (size.width - glyph.size.width) / 2,
+                                      y: (size.height - glyph.size.height) / 2,
+                                      width: glyph.size.width, height: glyph.size.height))
             }
         }
         cache[key] = image
@@ -169,14 +170,14 @@ struct SettingsRow {
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         if let placeholder { field.placeholder = placeholder }
-        field.textColor = .secondaryLabel
+        field.textColor = Native.Color.ink2
         let row = UIStackView(arrangedSubviews: [label, field]); row.spacing = 12
         row.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
         return .view(row)
     }
     /// Secondary text shown as its own row (live status lines).
     static func note(_ label: UILabel) -> Self {
-        label.font = .preferredFont(forTextStyle: .footnote); label.textColor = .secondaryLabel; label.numberOfLines = 0
+        label.font = .preferredFont(forTextStyle: .footnote); label.textColor = Native.Color.ink2; label.numberOfLines = 0
         return .view(label)
     }
 }
@@ -204,15 +205,20 @@ final class SettingsPageController: UITableViewController {
 
     init(title: String, build: @escaping () -> [SettingsSection]) {
         self.build = build
-        super.init(style: .insetGrouped)
+        super.init(style: .plain)
         self.title = title
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        tableView.backgroundColor = Native.Color.canvas
+        let atmosphere = Native.AtmosphereView()
+        atmosphere.contentMode = .redraw
+        tableView.backgroundView = atmosphere
+        tableView.separatorStyle = .none
         tableView.keyboardDismissMode = .interactive
-        navigationItem.largeTitleDisplayMode = .never
+        navigationItem.largeTitleDisplayMode = .automatic
         NotificationCenter.default.addObserver(self, selector: #selector(statusChanged(_:)), name: StatusLabel.didChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(editingEnded(_:)), name: UITextField.textDidEndEditingNotification, object: nil)
     }
@@ -270,8 +276,46 @@ final class SettingsPageController: UITableViewController {
 
     override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { sections[section].rows.count }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { sections[section].header }
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? { sections[section].footer }
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        guard let header = sections[section].header else { return nil }
+        let label = UILabel()
+        label.text = header
+        label.font = Native.Font.label
+        label.textColor = Native.Color.ink2
+        let container = UIView()
+        container.addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Native.Space.pageList + Native.Space.panelPad),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Native.Space.pageList),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+        ])
+        return container
+    }
+    override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        sections[section].header == nil ? Native.Space.panelGap : 40
+    }
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        guard let footer = sections[section].footer else { return nil }
+        let label = UILabel()
+        label.text = footer
+        label.font = UIFontMetrics.default.scaledFont(for: Native.Font.subline)
+        label.textColor = Native.Color.ink2
+        label.numberOfLines = 0
+        let container = UIView()
+        container.addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Native.Space.pageList + Native.Space.panelPad),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Native.Space.pageList),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+        ])
+        return container
+    }
+    override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        sections[section].footer == nil ? 0.01 : UITableView.automaticDimension
+    }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if let cell = cells[indexPath] { return cell }
@@ -279,6 +323,32 @@ final class SettingsPageController: UITableViewController {
         let row = sections[indexPath.section].rows[indexPath.row]
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
+        cell.backgroundColor = .clear
+        cell.tintColor = Native.Color.tint
+        cell.layoutMargins = UIEdgeInsets(top: 8, left: Native.Space.pageList + Native.Space.panelPad,
+                                          bottom: 8, right: Native.Space.pageList + Native.Space.panelPad)
+        let rowCount = sections[indexPath.section].rows.count
+        let position: Native.SectionPosition = rowCount == 1 ? .single
+            : indexPath.row == 0 ? .top : indexPath.row == rowCount - 1 ? .bottom : .middle
+        cell.backgroundView = Native.sectionBackground(position: position)
+        let selectedBackground = Native.sectionBackground(position: position)
+        selectedBackground.backgroundColor = Native.Color.well
+        cell.selectedBackgroundView = selectedBackground
+        switch row.kind {
+        case .view: break // 自定义行自定高
+        default:
+            let minHeight: CGFloat = row.subtitle == nil ? Native.Space.rowHeight : Native.Space.rowTwoLineHeight
+            cell.contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: minHeight).isActive = true
+        }
+        if indexPath.row < rowCount - 1 {
+            let line = Native.hairline()
+            cell.contentView.addSubview(line)
+            NSLayoutConstraint.activate([
+                line.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: Native.Space.pageList + 60),
+                line.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -Native.Space.pageList),
+                line.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
+            ])
+        }
         if case .view(let custom) = row.kind {
             custom.removeFromSuperview()
             custom.translatesAutoresizingMaskIntoConstraints = false
@@ -293,11 +363,11 @@ final class SettingsPageController: UITableViewController {
             content.text = row.title
             content.secondaryText = subtitle ?? row.detail?()
             if subtitle != nil {
-                content.secondaryTextProperties.color = .secondaryLabel
+                content.secondaryTextProperties.color = Native.Color.ink2
                 content.secondaryTextProperties.numberOfLines = 0
             }
             if let icon = row.icon { content.image = SettingsIcon.image(icon.symbol, icon.color) }
-            if row.destructive { content.textProperties.color = .systemRed }
+            if row.destructive { content.textProperties.color = Native.Color.error }
             switch row.kind {
             case .page:
                 cell.accessoryType = .disclosureIndicator; cell.selectionStyle = .default
@@ -310,12 +380,12 @@ final class SettingsPageController: UITableViewController {
                 cell.selectionStyle = .default
                 if row.opensExternalLink {
                     let indicator = UIImageView(image: UIImage(systemName: "arrow.up.right"))
-                    indicator.tintColor = .secondaryLabel
+                    indicator.tintColor = Native.Color.ink2
                     indicator.sizeToFit()
                     cell.accessoryView = indicator
                     cell.accessibilityHint = CWL("打开外部链接")
                 }
-                if !row.destructive, row.icon == nil, row.checked == nil { content.textProperties.color = .tintColor }
+                if !row.destructive, row.icon == nil, row.checked == nil { content.textProperties.color = Native.Color.ink }
             case .view, .info:
                 break
             }

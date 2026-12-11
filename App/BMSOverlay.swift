@@ -84,10 +84,10 @@ final class BMSOverlayPresenter {
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             UIColor.black.withAlphaComponent(background.opacity).setFill()
-            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 16).fill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: Native.Radius.tile).fill()
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
-            let color: UIColor = alarm ? .systemOrange : .white
+            let color: UIColor = alarm ? Native.Color.error : .white
             for (index, line) in text.components(separatedBy: "\n").prefix(2).enumerated() {
                 let baseFont = UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
                 let width = (line as NSString).size(withAttributes: [.font: baseFont]).width

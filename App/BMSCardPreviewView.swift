@@ -38,14 +38,14 @@ final class BMSCardPreviewView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = false; isAccessibilityElement = true; accessibilityLabel = "BMS 卡片布局预览"
-        layer.cornerRadius = 12; clipsToBounds = true
+        layer.cornerRadius = Native.Radius.ribbon; clipsToBounds = true
         aspectConstraint = heightAnchor.constraint(equalTo: widthAnchor, multiplier: 480 / 848)
         aspectConstraint?.isActive = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func draw(_ rect: CGRect) {
-        UIColor.secondarySystemBackground.setFill(); UIRectFill(bounds)
+        Native.Color.well.setFill(); UIRectFill(bounds)
         let roads = UIBezierPath()
         for x in stride(from: CGFloat(24), to: bounds.width, by: 54) {
             roads.move(to: CGPoint(x: x, y: 0)); roads.addLine(to: CGPoint(x: x + 24, y: bounds.height))
@@ -59,7 +59,7 @@ final class BMSCardPreviewView: UIView {
         route.addLine(to: CGPoint(x: bounds.width * 0.4, y: bounds.height * 0.52))
         route.addLine(to: CGPoint(x: bounds.width * 0.63, y: bounds.height * 0.52))
         route.addLine(to: CGPoint(x: bounds.width * 0.68, y: 0))
-        UIColor.systemBlue.withAlphaComponent(0.7).setStroke(); route.lineWidth = 5; route.lineJoinStyle = .round; route.stroke()
+        Native.Color.tint.withAlphaComponent(0.7).setStroke(); route.lineWidth = 5; route.lineJoinStyle = .round; route.stroke()
         guard let image else { return }
         let width = bounds.width * CGFloat(configuration.size.widthFraction)
         let height = width * CGFloat(image.height) / CGFloat(image.width)
