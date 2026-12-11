@@ -39,11 +39,17 @@ enum WiFiCredentials {
               let password = String(data: data, encoding: .utf8) else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
+        // 惰性迁移：老版本存的是 WhenUnlocked，锁屏时读不到；读成功说明现在是解锁态，
+        // 顺手把访问级别改成 AfterFirstUnlock，之后锁屏唤醒也能读到。改失败不管（下次重扫会重存）。
+        let upgrade: [String: Any] = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        SecItemUpdate(query(ssid) as CFDictionary, upgrade as CFDictionary)
         return password
     }
     static func save(_ password: String, for ssid: String) throws {
+        // AfterFirstUnlock（不是 WhenUnlocked）：蓝牙唤醒跑在后台、手机锁在口袋里；
+        // WhenUnlocked 的条目锁屏后读不到，唤醒正需要密码时反而拿不到。首次解锁后到重启前都可读。
         let attributes: [String: Any] = [kSecValueData as String: Data(password.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         var status = SecItemUpdate(query(ssid) as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             status = SecItemAdd(query(ssid).merging(attributes) { _, value in value } as CFDictionary, nil)

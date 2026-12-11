@@ -1091,7 +1091,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     // MARK: - 车机蓝牙自动唤醒 / 快捷指令 / `*` 退出
 
     /// 蓝牙唤醒入口（ZeehoBLEWake.onWake）：车机蓝牙连上了。
-    /// 抑制由管理器侧判断（新一程清掉、非新一程被拦）；这里只处理“等 Wi-Fi 再启动”。
+    /// 抑制由管理器侧判断（新一程清掉、非新一程被拦）；这里只处理“切 Wi-Fi 再启动”。
     /// 已在运行就不重起，避免把正在跑的会话掀翻；但输出失败后进空闲监听时 running
     /// 仍是 true（僵尸态），那时唤醒必须能启动，否则蓝牙回来也连不上（日志 7a2db8df）。
     func handleBLEWake() {
@@ -1103,10 +1103,39 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         bleWakeWaitTask?.cancel()
         bleWakeWaitTask = Task { [weak self] in
             guard let self else { return }
-            // 已绑车机 Wi-Fi（扫码绑定过）：等 iOS 自动加入该网络。
-            // 没绑过：只要有了 Wi-Fi 地址就启动（走设置里的 SSID）。
-            // 唤醒时绝不碰密码：iOS 首次加入后已记住该网络，等自动加入即可。
             let boundSSID = ZeehoBindingStore.boundSSID ?? ""
+            // 已在车机 Wi-Fi 上：直接启动。
+            if !boundSSID.isEmpty, await self.currentWiFiSSID() == boundSSID {
+                self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
+                self.startReceiver(automatic: true)
+                return
+            }
+            // 送外卖回来时手机常还连着店里的 Wi-Fi（KFC/奶茶店）：iOS 不会主动从一个
+            // 能上网的网络切到没网的车机 AP，等自动加入永远等不到（构建 51 之前就是这么等的）。
+            // 所以蓝牙一连上就主动切：用扫码绑定时存好的密码调 NEHotspotConfiguration
+            // 强制加入车机 Wi-Fi（和扫码入网同一条路，带 15 秒验证）。
+            // 密码存在本机钥匙串（AfterFirstUnlock，锁屏也能读），只用来入网，不上传。
+            let savedPassphrase: String? = !boundSSID.isEmpty ? try? WiFiCredentials.password(for: boundSSID) : nil
+            if !boundSSID.isEmpty, let passphrase = savedPassphrase {
+                self.log(CWL("[蓝牙唤醒] 正在切回车机 Wi-Fi…"))
+                let joined: Bool = await withCheckedContinuation { continuation in
+                    ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
+                        continuation.resume(returning: error == nil)
+                    }
+                }
+                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
+                if joined {
+                    self.log(CWL("[蓝牙唤醒] 已切回车机 Wi-Fi，启动投屏"))
+                    self.startReceiver(automatic: true)
+                    return
+                }
+                self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败，再等 15 秒看 iOS 会不会自己切回来"))
+            } else if !boundSSID.isEmpty {
+                // 绑了 SSID 但没存下密码（重装后没重扫，或钥匙串读不到）：只能等自动加入。
+                self.log(CWL("[蓝牙唤醒] 没有保存的车机 Wi-Fi 密码，等自动加入（重装后需重扫二维码绑定）"))
+            }
+            // 没绑过 SSID：只要有了 Wi-Fi 地址就启动（走设置里的 SSID）。
+            // 有绑定但主动切失败：再等 15 秒看 iOS 会不会自己切回来。
             for _ in 0..<30 { // 每 0.5 秒查一次，最多 15 秒
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
@@ -2423,7 +2452,7 @@ extension ReceiverViewController {
                 })
             }
             rows.append(.guide(CWL("怎么用"), icon: ("info.circle.fill", Native.Color.ink2),
-                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 或 ZEEHO- 开头）。绑定后，上车通电、蓝牙一连，后台 App 自动启动投屏，不用掏手机。")))
+                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 或 ZEEHO- 开头），再扫码绑定车机 Wi-Fi（存下密码）。绑定后，上车通电、蓝牙一连，后台 App 自动切回车机 Wi-Fi 并启动投屏，不用掏手机。")))
             rows.append(.guide(CWL("搜不到设备？"), icon: ("questionmark.circle.fill", Native.Color.ink2),
                 CWL("先退出极核 App 再扫：ZEEHO App 连着车机蓝牙时，车机可能不广播，扫不到。已绑过的设备不用扫，打开总开关后直接用系统记录重连。")))
             rows.append(.guide(CWL("强杀后台后"), icon: ("exclamationmark.triangle.fill", Native.Color.ink2),
@@ -2432,7 +2461,7 @@ extension ReceiverViewController {
                 CWL("去 iPhone「快捷指令」→「自动化」→ 新建：触发条件选「蓝牙」连接车机蓝牙（CFMOTO- 或 ZEEHO- 开头）时，动作为「运行『启动极核 CarPlay』」（App 动作）或「打开 URL：zeeho-carplay://start」。配好后即使 App 被清理，上车连蓝牙也能前台拉起。")))
             rows.append(.guide(CWL("经典蓝牙触发"), icon: ("info.circle.fill", Native.Color.ink2),
                 CWL("没做：iOS 没有干净的系统 API 告诉 App“某台经典蓝牙设备连上了”，只有音频路由变化——那是任何音频设备切换都会触发的信号，分辨不出是不是车机，也唤不醒被结束的 App。")))
-            return [SettingsSection(CWL("车机蓝牙自动唤醒"), footer: CWL("唤醒时不存、不传 Wi-Fi 密码：iOS 首次加入后已记住车机 Wi-Fi，唤醒只等自动加入；15 秒等不到就发通知提醒手动点启动。"), rows)]
+            return [SettingsSection(CWL("车机蓝牙自动唤醒"), footer: CWL("蓝牙一连上就主动切回车机 Wi-Fi：用扫码绑定时保存在本机钥匙串里的密码强制加入，密码不出本机。店里 Wi-Fi 还连着时 iOS 不会自动切回来。15 秒切不过去就发通知提醒手动点启动；重装后需重扫二维码重新保存密码。"), rows)]
         }
     }
 
