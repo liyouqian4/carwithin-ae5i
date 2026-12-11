@@ -162,6 +162,16 @@ final class TailingSocket: @unchecked Sendable {
         return result > 0 && item.revents & Int16(POLLIN) != 0
     }
 
+    /// 半关闭写端（发 FIN，读端保持开着），用于固件推送发完后等仪表关闭连接。
+    func shutdownWrite() {
+        lock.lock()
+        let fd = descriptor
+        lock.unlock()
+        if fd >= 0 {
+            _ = Darwin.shutdown(fd, SHUT_WR)
+        }
+    }
+
     func close() {
         lock.lock()
         let fd = descriptor

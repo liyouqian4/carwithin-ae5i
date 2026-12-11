@@ -2207,6 +2207,7 @@ extension ReceiverViewController {
             }
             connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", Native.Color.ink2), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
             connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", Native.Color.ink2)) { [unowned self] in self.headUnitPage() })
+            connection.append(.page(CWL("固件推送"), icon: ("arrow.down.circle.fill", Native.Color.ink2)) { [unowned self] in FirmwarePushViewController() })
             connection.append(.page(CWL("车机蓝牙自动唤醒"), icon: ("bluetooth", Native.Color.ink2), detail: {
                 guard ZeehoBLEWake.isEnabled else { return CWL("关闭") }
                 return ZeehoBLEWake.boundName ?? CWL("已开启，未绑定")
