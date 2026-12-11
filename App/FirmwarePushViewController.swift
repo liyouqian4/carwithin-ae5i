@@ -180,7 +180,7 @@ private enum FirmwarePackValidator {
         return String(bytes: bytes, encoding: .utf8) ?? ""
     }
 
-    private static func hex<D: Collection>(_ digest: D) -> String where D.Element == UInt8 {
+    private static func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
         digest.map { String(format: "%02x", $0) }.joined()
     }
 
