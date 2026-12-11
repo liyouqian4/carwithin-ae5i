@@ -143,8 +143,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 上一次完整握手的时刻：监听一直通时每 10 秒才握手一次，
     /// 避免每 2 秒发一次投屏请求打扰仪表。
     private var probeLastHandshakeAt = Date.distantPast
-    /// 蓝牙唤醒等 Wi-Fi 的等待任务（等 iOS 自动加入车机 Wi-Fi）。
+    /// 蓝牙唤醒等 Wi-Fi 的等待任务（主动切回车机 Wi-Fi，失败再等自动加入）。
     private var bleWakeWaitTask: Task<Void, Never>?
+    /// 蓝牙唤醒正在进行的切 Wi-Fi 任务（防抖：BLE 抖动时多个唤醒共用一次切网）。
+    private var bleWakeJoinTask: Task<Error?, Never>?
+    /// 上次切 Wi-Fi 失败的时间（防抖冷却起点）。
+    private var bleWakeJoinLastFailedAt: Date?
     /// 扫码连接入口与绑定状态（极核仪表连接卡片上）。
     private let qrScanButton = UIButton(type: .system)
     private let qrBindingLabel = UILabel()
@@ -1115,24 +1119,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             // 所以蓝牙一连上就主动切：用扫码绑定时存好的密码调 NEHotspotConfiguration
             // 强制加入车机 Wi-Fi（和扫码入网同一条路，带 15 秒验证）。
             // 密码存在本机钥匙串（AfterFirstUnlock，锁屏也能读），只用来入网，不上传。
+            // 防抖（日志 c5ed4be3）：BLE 一抖会连着来好几个唤醒，扎堆调 apply() 会被 iOS
+            // 同秒拒掉（21:32–21:34 四连败）；已有在飞的就等它出结果，30 秒内刚失败过就跳过。
+            // 失败原因必须记下来：构建 52 把 apply() 的错误吞了，7 次失败都不知道为什么。
             let savedPassphrase: String? = !boundSSID.isEmpty ? try? WiFiCredentials.password(for: boundSSID) : nil
+            var joinAttempted = false
+            var joinError: Error?
             if !boundSSID.isEmpty, let passphrase = savedPassphrase {
-                self.log(CWL("[蓝牙唤醒] 正在切回车机 Wi-Fi…"))
-                let joined: Bool = await withCheckedContinuation { continuation in
-                    ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
-                        continuation.resume(returning: error == nil)
+                if let inFlight = self.bleWakeJoinTask {
+                    self.log(CWL("[蓝牙唤醒] 已有切 Wi-Fi 在进行，等它出结果"))
+                    _ = await inFlight.value
+                    // 不在这里启动：创建方成功会直接启动；这里等下面的 15 秒轮询看到车机 Wi-Fi 再启动。
+                } else if let lastFailed = self.bleWakeJoinLastFailedAt, Date().timeIntervalSince(lastFailed) < 30 {
+                    self.log(CWL("[蓝牙唤醒] 30 秒内刚切失败过，这次跳过主动切，等自动加入"))
+                } else {
+                    self.log(CWL("[蓝牙唤醒] 正在切回车机 Wi-Fi…"))
+                    let task = Task<Error?, Never> {
+                        await withCheckedContinuation { continuation in
+                            ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
+                                continuation.resume(returning: error)
+                            }
+                        }
                     }
+                    self.bleWakeJoinTask = task
+                    joinError = await task.value
+                    self.bleWakeJoinTask = nil
+                    joinAttempted = true
                 }
-                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
-                if joined {
-                    self.log(CWL("[蓝牙唤醒] 已切回车机 Wi-Fi，启动投屏"))
-                    self.startReceiver(automatic: true)
-                    return
-                }
-                self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败，再等 15 秒看 iOS 会不会自己切回来"))
             } else if !boundSSID.isEmpty {
                 // 绑了 SSID 但没存下密码（重装后没重扫，或钥匙串读不到）：只能等自动加入。
                 self.log(CWL("[蓝牙唤醒] 没有保存的车机 Wi-Fi 密码，等自动加入（重装后需重扫二维码绑定）"))
+            }
+            // 切网结果先记下来，再查取消——新唤醒取消旧任务时不能把旧结果吞掉
+            //（日志 c5ed4be3 里 3 次切网没下文，就是取消后直接 return 了）。
+            if joinAttempted {
+                if let joinError {
+                    self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败：{1}", [joinError.localizedDescription]))
+                    self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败，再等 15 秒看 iOS 会不会自己切回来"))
+                    self.bleWakeJoinLastFailedAt = Date()
+                } else {
+                    self.log(CWL("[蓝牙唤醒] 已切回车机 Wi-Fi，启动投屏"))
+                }
+            }
+            guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
+            if joinAttempted, joinError == nil {
+                self.startReceiver(automatic: true)
+                return
             }
             // 没绑过 SSID：只要有了 Wi-Fi 地址就启动（走设置里的 SSID）。
             // 有绑定但主动切失败：再等 15 秒看 iOS 会不会自己切回来。
