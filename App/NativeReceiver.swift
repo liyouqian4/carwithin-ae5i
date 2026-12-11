@@ -82,6 +82,8 @@ final class NativeReceiver {
     var onZeehoHomeWait: ((Bool) -> Void)?
     /// 回家访问模式下会话断开（仪表约 11 秒掐断）：调用方无限重连握手，直到回投屏或看门狗停。
     var onZeehoHomeWaitFailure: ((String) -> Void)?
+    /// 正常投屏中会话死了（非回家访问、非 `*` 停放）：界面层进空闲监听探针等仪表回来。
+    var onZeehoOutputFailure: ((String) -> Void)?
     /// Main thread: the CarPlay car button was tapped (requestUI).
     var onCarUIRequested: (() -> Void)?
     var onLog: ((String) -> Void)?
@@ -134,6 +136,9 @@ final class NativeReceiver {
                     },
                     onHomeWaitFailure: { [weak self] message in
                         DispatchQueue.main.async { self?.onZeehoHomeWaitFailure?(message) }
+                    },
+                    onOutputFailure: { [weak self] message in
+                        DispatchQueue.main.async { self?.onZeehoOutputFailure?(message) }
                     })
             }
             do { self.airPlayIdentity = advertise ? try AirPlayCredentials() : nil }

@@ -1017,7 +1017,7 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
 - 待朋友实测：装构建 48，进 CarPlay，短按 BACK 应只做 CarPlay 内返回，不再拉起手机设置页；短按 `*` 应接听/挂断电话（来电时接听，通话中挂断），长按 `*` 仍唤醒 Siri。
 - 状态：已推 2026-12-10（commit 7e70292）；CI 运行 #48 成功（run ID 48562870954）：产物 CarWithin-AE5i-unsigned-r48-7e70292，2,288,474 字节（约 2.18 MB），SHA-256 c3538e79e61504ddb90a1a7e39b30ba6532fae15410ce2686c02974ba2888579（artifacts API digest 核实）；待朋友实测。
 
-### Native 风格重构（2026-12-10 晚，用户指定，本地进行中，未推）
+### Native 风格重构（2026-12-10 晚，用户指定）
 
 - 风格来源：https://stringers.io/styles/cards/native.md（Native，iOS 当代自带风：暖白画布 + 顶部冷雾与暖光、磨砂玻璃面板、系统字体、特大中等字重数字、一处琥珀色）；参考图 https://stringers.io/styles/refs/native.jpg（四屏日光应用）。
 - `DESIGN.md`（项目根目录）：风格的提炼版（非原文转载，含完整 token 数值与本项目落点表）。
@@ -1026,7 +1026,21 @@ SET 帧永远等不到（日志 3c04b213、83682143）。所以改成待命画�
 - 设置页（SettingsUI）：彩色图标块改裸字形 ink-2；insetGrouped 改 plain + 画布 + 氛围底；每组一块 26pt 玻璃面板，行 54/66pt，分隔线左缩进 60pt，行尾值等宽数字；分组头 15/600 ink-2；删除红改 error 色；无图标动作行改墨字。
 - 次要界面已改完并核对：SupportViews、AppReleaseViews、BMS 各视图、扫码、字段顺序，同一套 token；12 个文件相对 fork/main 共 +1086/-221 行；grep 已确认 12 个文件无 systemBlue/Green/Orange/Teal/Purple、grouped 背景、insetGrouped 残留。AppReleaseViews 的描边按钮并入玻璃胶囊次按钮（规范无描边按钮）；BMS 趋势图注“蓝线”改“琥珀线”。
 - 未改行为：全部按钮、开关、菜单、扫码、投屏、日志、画中画、按键映射的触发与数据流原样保留。车机内 CarPlay 车辆按钮图标（蓝渐变）不在手机界面改动范围内，未动。
-- 状态：本地未推，未编译验证（本机无 Xcode，须走 CI）；不与构建 48 混推。待用户点头后推构建 49 走 CI。
+- 状态：已推 2026-12-10（commit 1a3724b）；CI 成功（run ID 48697663718）：产物 CarWithin-AE5i-unsigned-r49-1a3724b，2,299,501 字节（约 2.19 MB），SHA-256 db1f5bbea56ace38c639880c3e76df04e547716b869c8e3ed9c57b5bd3ee5078（artifacts API digest 核实）。
+- 构建 49 实测（2026-12-10 19:02–19:08，日志 `CarWithin-diagnostics-7a2db8df.txt`）：正常使用、按键穿透、返回主菜单都没问题；但朋友送外卖离车后回来不会重连——19:07:28 会话因 Wi-Fi 超出范围死掉（输出失败：等待视频拉帧请求超时），之后 70 秒无任何重连尝试，见构建 50。
+
+### 构建 50：离车回来自动重连（2026-12-10 晚，日志 7a2db8df 驱动，本地未推）
+
+- 原因（已从日志 + 代码确认，三处）：
+  1. 正常投屏中会话死掉没有重连路：`ZeehoOutput` 输出循环 catch 里回家访问走无限握手、` * ` 停放走待命重连/探针，正常模式只记日志就收尾；界面还显示“运行中”，成僵尸态。`watchStartupAddress` 只看启动后 45 秒、有画面就退出，回来时没人看 Wi-Fi。
+  2. 探针的“消失重现”规则在离车场景下永远不成立：手机走远只剩 5G 时本机 Wi-Fi 地址是 nil，`checkExitedIdleProbe` 直接 return、不计 streak，回来时 streak 是 0。
+  3. 蓝牙唤醒也没兜住：日志里零行蓝牙——开关默认关、每次重装设置全清，朋友装构建 49 后没重开也没重绑 CFMOTO-1332；而且就算开了，`handleBLEWake` 见 `running` 就直接拒（僵尸态 running 仍是 true）。
+- 改动（3 个文件，相对 fork/main 构建 49 后 +44/-10 行）：
+  1. `App/ZeehoOutput.swift`：新增 `onOutputFailure` 回调；输出循环 catch 里正常模式（非回家访问、非停放、active）调它；`start` 与 `Session.init` 透传。
+  2. `App/NativeReceiver.swift`：新增 `var onZeehoOutputFailure`，主队列转发。
+  3. `App/ReceiverViewController.swift`：接上后进空闲监听探针（`enterExitedIdleListening`）+ 状态“连接已断开，回来后自动重连”；探针里本机无 Wi-Fi 地址也算一次“消失”（streak++），回来握手成功就 `startReceiver(automatic: true)`；`handleBLEWake` 在 `exitedIdle` 时不再被 `running` 挡住（等 Wi-Fi 的两处 guard 同改）。
+- 不变：看门狗 20 分钟没 Wi-Fi / 30 分钟没投屏自停仍兜底（离车超 20 分钟就全停，回来靠蓝牙唤醒——前提是开着开关且绑了 CFMOTO-1332）；`*` 停放、回家访问、探针“消失重现”的原有规则不动；仪表一直在线时的瞬断仍靠手动重进（探针不误触发）。
+- 待朋友实测：装构建 50，投屏后离车送一单（约 10 分钟），回来不碰手机，看 CarPlay 是否自己回来；导出日志确认有没有“[重连] 会话已断开，进空闲监听等仪表回来自动重连”和“仪表重新就绪（按 SET 后），正在重新进入 CarPlay…”。
 
 ### 待确认（需真机验证）
 

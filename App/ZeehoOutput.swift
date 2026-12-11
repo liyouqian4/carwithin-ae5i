@@ -30,7 +30,8 @@ final class ZeehoOutput {
                onStandbyFailure: ((String) -> Void)? = nil,
                homeWaitMode: Bool = false,
                onHomeWait: ((Bool) -> Void)? = nil,
-               onHomeWaitFailure: ((String) -> Void)? = nil) {
+               onHomeWaitFailure: ((String) -> Void)? = nil,
+               onOutputFailure: ((String) -> Void)? = nil) {
         stop()
         // 自动档按像素数放大码率（2048×968 是旧款 1024×480 的 4 倍，再留余量给文字边缘），
         // 手动档直接采用用户选的 Mbit/s；上限 24 Mbit/s 是为了压住帧率抖动。
@@ -54,7 +55,8 @@ final class ZeehoOutput {
                            onKeyEvent: onKeyEvent, standbyMode: standbyMode,
                            onStandby: onStandby, onStandbyFailure: onStandbyFailure,
                            homeWaitMode: homeWaitMode, onHomeWait: onHomeWait,
-                           onHomeWaitFailure: onHomeWaitFailure)
+                           onHomeWaitFailure: onHomeWaitFailure,
+                           onOutputFailure: onOutputFailure)
         session = next
         let overlay = bmsImage, configuration = bmsConfiguration
         queue.async {
@@ -158,6 +160,9 @@ final class ZeehoOutput {
         private let homeWaitMode: Bool
         private let onHomeWait: ((Bool) -> Void)?
         private let onHomeWaitFailure: ((String) -> Void)?
+        /// 正常投屏中会话死了（非回家访问、非 `*` 停放）：通知界面层进空闲监听探针，
+        /// 等仪表回来自动重连。以前这里没有回调，只记日志就收尾（日志 7a2db8df）。
+        private let onOutputFailure: ((String) -> Void)?
         /// 回家访问状态（lock 保护）：homeWaitRequested = 待命画面下按了 BACK，正在回原生主界面；
         /// homeWaiting = 当前会话正在握手循环里等 SET；homeReleased = 已检测到 SET、切回 live。
         /// homeWaitRequested 在 beginCasting 恢复 live 时清掉——此后会话死了不再走回家访问回退。
@@ -217,7 +222,8 @@ final class ZeehoOutput {
              standbyMode: Bool = false, onStandby: ((Bool) -> Void)? = nil,
              onStandbyFailure: ((String) -> Void)? = nil,
              homeWaitMode: Bool = false, onHomeWait: ((Bool) -> Void)? = nil,
-             onHomeWaitFailure: ((String) -> Void)? = nil) {
+             onHomeWaitFailure: ((String) -> Void)? = nil,
+             onOutputFailure: ((String) -> Void)? = nil) {
             self.queue = queue
             self.frameRate = frameRate
             self.sourceSize = sourceSize
@@ -238,6 +244,7 @@ final class ZeehoOutput {
             self.homeWaitRequested = homeWaitMode
             self.onHomeWait = onHomeWait
             self.onHomeWaitFailure = onHomeWaitFailure
+            self.onOutputFailure = onOutputFailure
             // AE5i 私人版：永远兼容转码，不走直传。
             self.usesRelay = false
             self.onState = onState
@@ -853,7 +860,9 @@ final class ZeehoOutput {
                 } catch {
                     // 待命画面下会话死了：通知界面层走 onZeehoStandbyFailure 回退链
                     //（`*` 后待命重连、重连 3 次失败才回空闲监听探针），而不是静默收尾；
-                    // 其它情况只记日志（行为不变）。
+                    // 正常投屏中会话死了也一样：走 onOutputFailure 进空闲监听探针，
+                    // 等仪表回来自动重连（以前只记日志就收尾，日志 7a2db8df 19:07:28
+                    // 会话死后 70 秒无任何重连尝试，界面还显示“运行中”）。
                     // 回家访问下会话死是设计内的循环（仪表约 11 秒掐断就重连）：不记成“失败”，
                     // 只记一行握手循环标记，走 onHomeWaitFailure 无限重连。
                     let diedWhileParked = lock.withLock { softParked }
@@ -871,6 +880,9 @@ final class ZeehoOutput {
                         onHomeWaitFailure?(CWL("[回家访问] 会话已关闭，正在重连握手…"))
                     } else if diedWhileParked {
                         onStandbyFailure?(CWL("[* 退出] 停放时仪表连接已断开，回到空闲监听"))
+                    } else if active {
+                        // 用户主动停掉时 active 为 false，不进探针。
+                        onOutputFailure?(CWL("[重连] 会话已断开，正在等仪表回来自动重连"))
                     }
                 }
                 connection.close()

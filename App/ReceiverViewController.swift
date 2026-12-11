@@ -506,6 +506,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.stop()
             self.statusLabel.text = message
         }
+        receiver.onZeehoOutputFailure = { [weak self] message in
+            guard let self, self.running else { return }
+            // 正常投屏中会话死了（多半是离车送外卖、Wi-Fi 掉了）：以前只记日志就收尾，
+            // 界面还显示“运行中”，回来也不重连（日志 7a2db8df 19:07:28）。
+            // 进空闲监听探针：仪表消失重现后自动重连，不用掏手机；
+            // 看门狗 20 分钟没 Wi-Fi / 30 分钟没投屏自停仍兜底。
+            self.log(message)
+            self.enterExitedIdleListening()
+            self.statusLabel.text = CWL("连接已断开，回来后自动重连")
+        }
         receiver.onGoHomeRequested = { [weak self] in self?.goHomeFromStandby() }
         receiver.onZeehoHomeWait = { [weak self] waiting in self?.handleZeehoHomeWait(waiting) }
         receiver.onZeehoHomeWaitFailure = { [weak self] message in self?.handleZeehoHomeWaitFailure(message) }
@@ -1082,10 +1092,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     /// 蓝牙唤醒入口（ZeehoBLEWake.onWake）：车机蓝牙连上了。
     /// 抑制由管理器侧判断（新一程清掉、非新一程被拦）；这里只处理“等 Wi-Fi 再启动”。
-    /// 已在运行就不重起，避免把正在跑的会话掀翻。
+    /// 已在运行就不重起，避免把正在跑的会话掀翻；但输出失败后进空闲监听时 running
+    /// 仍是 true（僵尸态），那时唤醒必须能启动，否则蓝牙回来也连不上（日志 7a2db8df）。
     func handleBLEWake() {
         guard ZeehoBLEWake.isEnabled else { return }
-        if running {
+        if running && !exitedIdle {
             log(CWL("[蓝牙唤醒] CarPlay 已在运行，不重复启动"))
             return
         }
@@ -1098,7 +1109,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let boundSSID = ZeehoBindingStore.boundSSID ?? ""
             for _ in 0..<30 { // 每 0.5 秒查一次，最多 15 秒
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled, !self.running else { return }
+                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 if !boundSSID.isEmpty {
                     if await self.currentWiFiSSID() == boundSSID {
                         self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
@@ -1111,7 +1122,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     return
                 }
             }
-            guard !Task.isCancelled, !self.running else { return }
+            guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
             self.log(CWL("[蓝牙唤醒] 15 秒内没等到车机 Wi-Fi，请手动打开 App 点「启动本机 CarPlay」"))
             ZeehoBLEWake.postNotification(title: CWL("极核 CarPlay 等待 Wi-Fi"),
                 body: CWL("已连上车机蓝牙，但还没连上车机 Wi-Fi。请打开 App 点「启动本机 CarPlay」。"))
@@ -1358,8 +1369,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 三条里任何一条不满足，都留在空闲监听继续等；仪表一直在线时不自动重连，
     /// 靠手动点「重新进入 CarPlay」。
     private func checkExitedIdleProbe() -> Bool {
-        guard let exitedAt, let localIP = localCarPlayAddress,
-              let targetIP = probeTargetIP else { return false }
+        guard let exitedAt, let targetIP = probeTargetIP else { return false }
+        guard let localIP = localCarPlayAddress else {
+            // 手机不在任何 Wi-Fi 上（离车走远了，只剩 5G）：仪表肯定探不到，算一次“消失”。
+            // 不这样计，回来时 streak 是 0，“消失重现”永远不成立，探针永远不重连。
+            probeLastUp = false
+            probeUnavailableStreak += 1
+            return false
+        }
         // 第一层：裸连 10930（不发数据，只看监听在不在），每 2 秒一次。
         let up = TailingConnection.probeAnnouncementPort(localIP: localIP, targetIP: targetIP)
         let transitionedUp = up && !probeLastUp
