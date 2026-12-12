@@ -488,6 +488,10 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         toggleRow.alignment = .center
         let toggleLabel = bodyLabel(CWL("仅推包（开=只送包不刷写；关=传完触发刷写，不可逆）"))
         toggleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // 开关被挤出屏幕右缘（2026-12-12 用户视频）：文字必须能压缩换行，开关不许缩。
+        toggleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pushOnlySwitch.setContentHuggingPriority(.required, for: .horizontal)
+        pushOnlySwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
         pushOnlySwitch.isOn = pushOnly
         pushOnlySwitch.addTarget(self, action: #selector(pushOnlyChanged), for: .valueChanged)
         toggleRow.addArrangedSubview(toggleLabel)
@@ -622,7 +626,9 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     @objc private func pickPack() {
         // 不按扩展名过滤：.BIN 在“文件”里经常被灰掉选不了（构建 55 的问题）。
         // 任何文件都能选，合不合格由预检（大小/GEMINI 魔数/分区 MD5）说了算。
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .item])
+        // asCopy：系统先把文件拷进 App 临时目录再回调，避免从 Chrome 等文件提供方
+        // 选 128 MB 包时安全作用域读取卡住/无声失败（2026-12-12 用户实测导入不了）。
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .item], asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = false
         present(picker, animated: true)
@@ -630,6 +636,14 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else { return }
+        // 128 MB 拷贝+SHA-256+分区 MD5 预检要几秒，先给明确状态，别让用户以为没导入。
+        preflight = nil
+        preflightError = nil
+        packInfoLabel.text = CWL("正在导入并预检：{1}…", [url.lastPathComponent])
+        packStatusLabel.text = CWL("128 MB 包要算 SHA-256 和分区 MD5，等几秒。")
+        packStatusLabel.textColor = Native.Color.ink2
+        pickButton.isEnabled = false
+        LocalDiagnosticLog.append("[固件推送] 已选文件，开始导入预检：\(url.lastPathComponent)")
         workQueue.async { [weak self] in
             guard let self else { return }
             let accessing = url.startAccessingSecurityScopedResource()
@@ -653,6 +667,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                     self.progressView.progress = 0
                     self.progressLabel.text = ""
                     LocalDiagnosticLog.append("[固件推送] 预检通过：\(info.fileName)，SHA-256 \(info.sha256)")
+                    self.pickButton.isEnabled = true
                     self.updateUI()
                 }
             } catch {
@@ -662,6 +677,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                     self.pushResult = nil
                     self.pushError = nil
                     LocalDiagnosticLog.append("[固件推送] 预检失败：\(error.localizedDescription)")
+                    self.pickButton.isEnabled = true
                     self.updateUI()
                 }
             }
