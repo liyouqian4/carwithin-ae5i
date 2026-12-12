@@ -147,10 +147,17 @@ final class CarPlayMediaSession {
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))
     }
-    /// Momentary HID key: the press report followed by the all-released report.
+    /// HID 按键保持时间：按下后隔多久再发松开。零延迟的按下+松开会被 CarPlay 漏掉
+    /// （旋钮 BACK 尤甚：按下有时根本没被看到，用户才要连按很多次才退出），
+    /// 保持约 100ms 让按键能被可靠看到，接近真实按键时长。
+    private static let hidHoldDelay: TimeInterval = 0.1
+
+    /// Momentary HID key: the press report, then the all-released report after a short hold.
     func pressHID(_ uuid: String, _ report: Data, release: Data) {
         guard sendHID(uuid, report, label: CWL("按键")) else { onLog?(CWL("按键未发送：事件通道尚未连接")); return }
-        _ = sendHID(uuid, release, label: CWL("按键"))
+        queue.asyncAfter(deadline: .now() + Self.hidHoldDelay) { [weak self] in
+            _ = self?.sendHID(uuid, release, label: CWL("按键"))
+        }
     }
     func requestSiri() {
         guard sendCommand(["type": "requestSiri", "params": ["siriAction": 2]], label: "Siri") else {
