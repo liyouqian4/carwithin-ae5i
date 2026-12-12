@@ -324,6 +324,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     private var pushResult: FirmwarePushClient.Result?
     private var pushError: String?
     private var lastProgressUIUpdate = Date.distantPast
+    private var pushStartedAt: Date?
     private let workQueue = DispatchQueue(label: "com.carwithin.firmwarepush")
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
@@ -598,10 +599,22 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         guard now.timeIntervalSince(lastProgressUIUpdate) >= 0.25 || sent >= total else { return }
         lastProgressUIUpdate = now
         let percent = total > 0 ? sent * 100 / total : 0
-        progressLabel.text = CWL("已发 {1} / {2}（{3}%）· ACK {4} 个",
+        // 速度和剩余时间：128 MB 包传几分钟，没这两个数用户不知道还要等多久。
+        var speedText = ""
+        if let started = pushStartedAt {
+            let elapsed = now.timeIntervalSince(started)
+            if elapsed > 1, sent > 0 {
+                let rate = Double(sent) / elapsed // 字节/秒
+                let remain = rate > 0 ? Double(total - sent) / rate : 0
+                speedText = CWL(" · {1} MB/s · 约剩 {2} 秒",
+                                [String(format: "%.1f", rate / 1_048_576),
+                                 String(Int(remain.rounded()))])
+            }
+        }
+        progressLabel.text = CWL("已发 {1} / {2}（{3}%）· ACK {4} 个{5}",
                                  [FirmwarePackValidator.formatBytes(sent),
                                   FirmwarePackValidator.formatBytes(total),
-                                  String(percent), String(ackCount)])
+                                  String(percent), String(ackCount), speedText])
     }
 
     // MARK: 选包与预检
@@ -737,6 +750,8 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         progressView.progress = 0
         progressLabel.text = ""
         lastProgressUIUpdate = .distantPast
+        pushStartedAt = Date()
+        progressLabel.text = CWL("正在连接仪表…")
         beginBackgroundTask()
         LocalDiagnosticLog.append("[固件推送] 开始推送：\(info.fileName)，SHA-256 \(info.sha256)，仅推包=\(pushOnly)")
         updateUI()
