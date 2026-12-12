@@ -6,11 +6,12 @@ import UniformTypeIdentifiers
 
 /// 固件推送（构建 54）：通过 10086 端口向仪表推整包 GEMINI_PACK.BIN（离线刷机）。
 ///
-/// 协议来源：2026-12-07 PCAPdroid 抓包（ZYNPG App 真实刷 AE5_i 1.0.1），
-/// Python 参考实现见 workspace/zynpg-ios-ota/ota-push.py（逻辑照搬）：
-/// TCP 192.168.0.1:10086，先发 24 字节 ASCII 头（十进制大小 + "GEMINI_PACK.BIN"），
-/// 再按 64 KiB 一块流式发整个 .bin；仪表约每 256–512 KiB 回 3 字节 ASCII "ACK"；
-/// 发完半关闭写端，等仪表自行关闭连接后重启进升级；没有客户端可见的校验步骤。
+/// 协议来源：2026-12-07 PCAPdroid 抓包 + 2026-12-11 逆向 zhbnext 0.15.5-next（53）
+/// 的 OTA 推送实现（lswlc33/zeeho-3d-models）后修正：
+/// TCP 192.168.0.1:10086，先发十进制大小 ASCII，停 200ms，再发 "GEMINI_PACK.BIN"，
+/// 停 2 秒，再流式发整个 .bin；发完停 3 秒排空；要刷写时最后发 3 字节 "OTA"
+/// 触发刷写并等回复。只推包（不发 "OTA"）仪表不会刷——构建 55 就是漏了这一步，
+/// 且把 "OTA" 误用成了连接探测。
 ///
 /// 只做推包；不碰 CarPlay 投屏、按键处理、开机动画。
 /// 接受任何合法的 GEMINI_PACK.BIN（以后带主题的包也走同一条路推，不用为主题另写通道）。
@@ -33,8 +34,8 @@ private enum FirmwarePushConst {
     static let sendTimeout: TimeInterval = 60
     /// 发完后等仪表关闭连接的最长等待（秒，与 Python 参考实现一致）。
     static let drainTimeout: TimeInterval = 120
-    /// 探测连接等回包的最长等待（秒，与 Python 参考实现一致）。
-    static let probeWait: TimeInterval = 3
+    /// 发完包、发 "OTA" 触发后等仪表回复的最长等待（秒，zhbnext 同值）。
+    static let flashWait: TimeInterval = 15
     /// 外层头长度（字节）。
     static let outerHeaderLength = 0x400
     /// 外层 MD5（32 字节 ASCII）在文件头的偏移。
@@ -229,35 +230,34 @@ private enum FirmwarePushClient {
         var total: Int
         var ackCount: Int
         var seconds: TimeInterval
+        var flashRequested: Bool
     }
 
-    /// 只读检查：连 10086、发 3 字节 "OTA" 探测（学 App 的做法；仪表不回包是正常的）。
-    /// 连上即算可达；返回的说明写给用户看。
+    /// 只读检查：只建 TCP 连接、什么都不发、立即关闭。连上即算可达。
+    /// 注意："OTA" 是发完包后的刷写触发命令，绝不能拿来探测（构建 55 的错误）。
     static func checkReachable() throws -> String {
         let socket = try TailingSocket.create()
         defer { socket.close() }
         try socket.connect(localIP: "0.0.0.0", remoteIP: FirmwarePushConst.host, port: FirmwarePushConst.port,
                            timeout: FirmwarePushConst.connectTimeout)
-        try socket.write(Data([0x4F, 0x54, 0x41]), timeout: 5) // "OTA"
-        do {
-            let data = try socket.readExactly(1, timeout: FirmwarePushConst.probeWait)
-            return CWL("10086 能连上。仪表回了 {1} 字节（抓包里是零字节回包）。", [String(data.count)])
-        } catch TailingError.timeout {
-            return CWL("10086 能连上。3 秒内仪表无回复（与抓包一致，正常）。")
-        } catch TailingError.closed {
-            return CWL("10086 能连上。仪表关闭了探测连接（0 字节）。")
-        }
+        return CWL("10086 能连上。")
     }
 
     /// 推送整包。只在用户明确确认后调用；任一步失败即中止，不自动重试。
-    /// 成功指“全部字节已发、只收到 ACK、仪表正常关闭连接”，不代表升级成功。
-    static func push(packURL: URL, header: Data, total: Int,
+    /// flashRequested=false 时只送包、不发 "OTA" 触发，仪表不会刷写。
+    /// 成功指“全部字节已发”（刷写模式另加“OTA 已发”），不代表升级成功。
+    static func push(packURL: URL, total: Int, flashRequested: Bool,
                      onProgress: @escaping (Progress) -> Void) throws -> Result {
         let socket = try TailingSocket.create()
         defer { socket.close() }
         try socket.connect(localIP: "0.0.0.0", remoteIP: FirmwarePushConst.host, port: FirmwarePushConst.port,
                            timeout: FirmwarePushConst.connectTimeout)
-        try socket.write(header, timeout: FirmwarePushConst.sendTimeout)
+        // 分段发头（zhbnext 实测时序）：大小 ASCII → 停 200ms → 文件名 → 停 2 秒 → 包体。
+        // 一次发完 24 字节头仪表不认，这是构建 55 推不进去的原因之一。
+        try socket.write(Data(String(total).utf8), timeout: FirmwarePushConst.sendTimeout)
+        Thread.sleep(forTimeInterval: 0.2)
+        try socket.write(Data(FirmwarePushConst.headerFileName.utf8), timeout: FirmwarePushConst.sendTimeout)
+        Thread.sleep(forTimeInterval: 2.0)
         let handle = try FileHandle(forReadingFrom: packURL)
         defer { try? handle.close() }
         var acks = AckCounter()
@@ -283,27 +283,25 @@ private enum FirmwarePushClient {
         guard sent == total else {
             throw FirmwarePushError.message(CWL("只发出 {1}/{2} 字节，文件读到一半断了。", [FirmwarePackValidator.formatBytes(sent), FirmwarePackValidator.formatBytes(total)]))
         }
-        // 半关闭写端（FIN），等仪表处理完自行关闭连接后重启进升级。
-        socket.shutdownWrite()
-        let deadline = Date().addingTimeInterval(FirmwarePushConst.drainTimeout)
-        var closedByDashboard = false
-        while Date() < deadline {
-            do {
-                let data = try socket.readExactly(3, timeout: 5)
-                if acks.feed(data) != nil {
-                    throw FirmwarePushError.message(CWL("仪表回了非 ACK 内容，中止。"))
+        // 发完停 3 秒排空（zhbnext 同值），再决定是否触发刷写。
+        Thread.sleep(forTimeInterval: 3.0)
+        if flashRequested {
+            // "OTA" 是刷写触发命令：发完等仪表回复/关连接，最多 15 秒。
+            try socket.write(Data([0x4F, 0x54, 0x41]), timeout: 5) // "OTA"
+            let deadline = Date().addingTimeInterval(FirmwarePushConst.flashWait)
+            while Date() < deadline {
+                do {
+                    _ = try socket.readExactly(1, timeout: 5)
+                    break // 有回复即算触发送达，内容不解析。
+                } catch TailingError.closed {
+                    break // 仪表关连接去刷写，正常。
+                } catch TailingError.timeout {
+                    continue
                 }
-            } catch TailingError.closed {
-                closedByDashboard = true
-                break
-            } catch TailingError.timeout {
-                continue // 还在等仪表处理，继续等。
             }
         }
-        guard closedByDashboard else {
-            throw FirmwarePushError.message(CWL("包已全部发出，但仪表在 120 秒内没有关闭连接。不要断电，先看仪表屏幕、等它自行重启；也可能它正在处理。"))
-        }
-        return Result(sent: sent, total: total, ackCount: acks.count, seconds: Date().timeIntervalSince(start))
+        return Result(sent: sent, total: total, ackCount: acks.count,
+                      seconds: Date().timeIntervalSince(start), flashRequested: flashRequested)
     }
 }
 
@@ -321,6 +319,8 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     private var reachDetail: String?
     private var currentSSID: String?
     private var pushing = false
+    /// 仅推包开关，默认开（只送包不刷写）；关掉才在传完后发 "OTA" 触发刷写。
+    private var pushOnly = true
     private var pushResult: FirmwarePushClient.Result?
     private var pushError: String?
     private var lastProgressUIUpdate = Date.distantPast
@@ -341,6 +341,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     private let pickButton = UIButton(type: .system)
     private let checkButton = UIButton(type: .system)
     private let pushButton = UIButton(type: .system)
+    private let pushOnlySwitch = UISwitch()
 
     deinit {
         endBackgroundTask()
@@ -474,6 +475,17 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         resultLabel.textColor = Native.Color.ink2
         resultLabel.numberOfLines = 0
         inner.addArrangedSubview(resultLabel)
+        let toggleRow = UIStackView()
+        toggleRow.axis = .horizontal
+        toggleRow.spacing = 12
+        toggleRow.alignment = .center
+        let toggleLabel = bodyLabel(CWL("仅推包（开=只送包不刷写；关=传完触发刷写，不可逆）"))
+        toggleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pushOnlySwitch.isOn = pushOnly
+        pushOnlySwitch.addTarget(self, action: #selector(pushOnlyChanged), for: .valueChanged)
+        toggleRow.addArrangedSubview(toggleLabel)
+        toggleRow.addArrangedSubview(pushOnlySwitch)
+        inner.addArrangedSubview(toggleRow)
         Native.primaryButton(pushButton)
         pushButton.setTitle(CWL("推送固件"), for: .normal)
         pushButton.addTarget(self, action: #selector(pushTapped), for: .touchUpInside)
@@ -524,10 +536,11 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         pushButton.isEnabled = canPush
         pickButton.isEnabled = !pushing
         checkButton.isEnabled = !pushing
+        pushOnlySwitch.isEnabled = !pushing
         if pushing {
             pushButton.setTitle(CWL("推送中…"), for: .normal)
         } else {
-            pushButton.setTitle(CWL("推送固件"), for: .normal)
+            pushButton.setTitle(pushOnly ? CWL("仅推送固件包") : CWL("推送并刷写"), for: .normal)
         }
         if let result = pushResult {
             progressView.progress = 1
@@ -535,8 +548,11 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                                      [FirmwarePackValidator.formatBytes(result.sent),
                                       FirmwarePackValidator.formatBytes(result.total),
                                       String(result.ackCount)])
-            resultLabel.text = CWL("传输完成（用时 {1} 秒）。这不代表升级成功：成功与否以仪表实际重启、新内容生效为准。仪表重启前不要断电。",
-                                   [String(format: "%.1f", result.seconds)])
+            resultLabel.text = result.flashRequested
+                ? CWL("传输完成，刷写命令已发（用时 {1} 秒）。这不代表升级成功：成功与否以仪表实际重启、新内容生效为准。仪表重启前不要断电。",
+                      [String(format: "%.1f", result.seconds)])
+                : CWL("传输完成（用时 {1} 秒）。这是仅推包：没有发刷写命令，仪表不会刷写。要刷请关掉“仅推包”再推一次。",
+                      [String(format: "%.1f", result.seconds)])
             resultLabel.textColor = Native.Color.success
         } else if let error = pushError {
             resultLabel.text = error
@@ -565,8 +581,9 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     // MARK: 选包与预检
 
     @objc private func pickPack() {
-        let binType = UTType(filenameExtension: "bin") ?? .data
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [binType])
+        // 不按扩展名过滤：.BIN 在“文件”里经常被灰掉选不了（构建 55 的问题）。
+        // 任何文件都能选，合不合格由预检（大小/GEMINI 魔数/分区 MD5）说了算。
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .item])
         picker.delegate = self
         picker.allowsMultipleSelection = false
         present(picker, animated: true)
@@ -619,17 +636,19 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     @objc private func checkDashboard() {
         guard !pushing else { return }
         reachable = nil
-        reachDetail = nil
+        reachDetail = CWL("正在连接车机 Wi-Fi 并检查 10086…")
         updateUI()
-        // 当前 Wi-Fi 名（读不到不拦，只展示；真正说了算的是 10086 连通）。
-        NEHotspotNetwork.fetchCurrent { [weak self] network in
+        // 不用用户手动连车机 Wi-Fi：有扫码绑定就用存好的密码自动加入，再测 10086。
+        // 没绑定/没存密码时直接测（用户可能已手动连上），连不上再提示。
+        let bound = ZeehoBindingStore.boundSSID ?? ""
+        let passphrase = bound.isEmpty ? nil : (try? WiFiCredentials.password(for: bound)) ?? nil
+        let probe: () -> Void = { [weak self] in
             guard let self else { return }
-            self.currentSSID = network?.ssid
-            let bound = ZeehoBindingStore.boundSSID ?? ""
-            if let ssid = network?.ssid, !bound.isEmpty, ssid != bound {
-                LocalDiagnosticLog.append("[固件推送] 当前 Wi-Fi 是 \(ssid)，不是绑定的车机 Wi-Fi \(bound)")
+            NEHotspotNetwork.fetchCurrent { [weak self] network in
+                guard let self else { return }
+                self.currentSSID = network?.ssid
+                DispatchQueue.main.async { self.updateUI() }
             }
-            DispatchQueue.main.async { self.updateUI() }
             self.workQueue.async { [weak self] in
                 guard let self else { return }
                 do {
@@ -650,6 +669,22 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                 }
             }
         }
+        if !bound.isEmpty, let passphrase, !passphrase.isEmpty {
+            ZeehoWiFiJoiner.join(ssid: bound, passphrase: passphrase) { [weak self] error in
+                if let error {
+                    LocalDiagnosticLog.append("[固件推送] 自动加入车机 Wi-Fi 失败：\(error.localizedDescription)，仍直接测 10086")
+                }
+                DispatchQueue.main.async { probe() }
+                _ = self
+            }
+        } else {
+            probe()
+        }
+    }
+
+    @objc private func pushOnlyChanged() {
+        pushOnly = pushOnlySwitch.isOn
+        updateUI()
     }
 
     // MARK: 推送
@@ -657,8 +692,10 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
     @objc private func pushTapped() {
         guard let info = preflight, let packURL, reachable == true, !pushing else { return }
         let confirmation = UIAlertController(
-            title: CWL("确认推送固件？"),
-            message: CWL("包：{1}\n大小：{2} 字节\nSHA-256：{3}\n\n刷写不可逆。推送中不要断电、不要切换 Wi-Fi、不要离开本页。", [info.fileName, FirmwarePackValidator.formatBytes(info.size), info.sha256]),
+            title: pushOnly ? CWL("确认仅推送固件包？") : CWL("确认推送并刷写？"),
+            message: pushOnly
+                ? CWL("包：{1}\n大小：{2} 字节\nSHA-256：{3}\n\n仅推包：只送包、不刷写。推送中不要断电、不要切换 Wi-Fi、不要离开本页。", [info.fileName, FirmwarePackValidator.formatBytes(info.size), info.sha256])
+                : CWL("包：{1}\n大小：{2} 字节\nSHA-256：{3}\n\n传完会发刷写命令，刷写不可逆。推送中不要断电、不要切换 Wi-Fi、不要离开本页。", [info.fileName, FirmwarePackValidator.formatBytes(info.size), info.sha256]),
             preferredStyle: .alert)
         confirmation.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
         confirmation.addAction(UIAlertAction(title: CWL("开始推送"), style: .destructive) { [weak self] _ in
@@ -675,12 +712,12 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         progressLabel.text = ""
         lastProgressUIUpdate = .distantPast
         beginBackgroundTask()
-        LocalDiagnosticLog.append("[固件推送] 开始推送：\(info.fileName)，SHA-256 \(info.sha256)")
+        LocalDiagnosticLog.append("[固件推送] 开始推送：\(info.fileName)，SHA-256 \(info.sha256)，仅推包=\(pushOnly)")
         updateUI()
         workQueue.async { [weak self] in
             guard let self else { return }
             do {
-                let result = try FirmwarePushClient.push(packURL: packURL, header: info.header, total: info.size) { progress in
+                let result = try FirmwarePushClient.push(packURL: packURL, total: info.size, flashRequested: !self.pushOnly) { progress in
                     DispatchQueue.main.async { [weak self] in
                         self?.setProgress(sent: progress.sent, total: progress.total, ackCount: progress.ackCount)
                     }
