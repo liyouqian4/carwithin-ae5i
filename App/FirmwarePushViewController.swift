@@ -387,6 +387,12 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
         buildPushPanel()
         buildFooter()
         updateUI()
+        // 进页面先读一次当前 Wi-Fi，车机信息区立刻有实况，不用等点检查。
+        NEHotspotNetwork.fetchCurrent { [weak self] network in
+            guard let self else { return }
+            self.currentSSID = network?.ssid
+            DispatchQueue.main.async { self.updateUI() }
+        }
     }
 
     // MARK: 面板
@@ -520,11 +526,31 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
             packInfoLabel.text = CWL("未选择。先从“文件”里选一个 GEMINI_PACK.BIN（128,094,208 字节）。")
             packStatusLabel.text = ""
         }
-        if let ssid = currentSSID {
-            dashInfoLabel.text = CWL("当前 Wi-Fi：{1}", [ssid])
+        // 车机信息：绑定记录（扫码时存的）+ 当前连接实况。
+        // iOS 不能像安卓那样扫 Wi-Fi Direct 设备列表，所以这里显示的是绑定信息，
+        // 连没连上以当前 Wi-Fi 名、本机 192.168.0.x 地址和 10086 检查结果为准。
+        var lines: [String] = []
+        if let bound = ZeehoBindingStore.boundSSID, !bound.isEmpty {
+            lines.append(CWL("已绑定仪表：{1}", [bound]))
+            if let mac = ZeehoBindingStore.boundMAC, !mac.isEmpty {
+                lines.append(CWL("仪表 MAC：{1}", [mac]))
+            }
+            if let model = ZeehoBindingStore.boundModel, !model.isEmpty {
+                lines.append(CWL("机型：{1}", [model]))
+            }
         } else {
-            dashInfoLabel.text = CWL("当前 Wi-Fi：读不到（可能没给定位权限），直接测 10086。")
+            lines.append(CWL("还没绑定仪表：先回首页扫码绑定，检查连接时才能自动连车机 Wi-Fi。"))
         }
+        if let ssid = currentSSID {
+            lines.append(CWL("当前 Wi-Fi：{1}", [ssid]))
+        } else {
+            lines.append(CWL("当前 Wi-Fi：读不到（可能没给定位权限）"))
+        }
+        if let localIP = ReceiverConfiguration.wifiIPv4Address() {
+            lines.append(CWL("本机地址：{1}", [localIP]))
+        }
+        lines.append(CWL("推送目标：192.168.0.1:10086（仪表是组主）"))
+        dashInfoLabel.text = lines.joined(separator: "\n")
         if let detail = reachDetail {
             dashStatusLabel.text = detail
             dashStatusLabel.textColor = (reachable == true) ? Native.Color.success : Native.Color.error
