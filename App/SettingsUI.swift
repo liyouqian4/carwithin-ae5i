@@ -205,7 +205,9 @@ final class SettingsPageController: UITableViewController {
 
     init(title: String, build: @escaping () -> [SettingsSection]) {
         self.build = build
-        super.init(style: .plain)
+        // .grouped 而不是 .plain：plain 样式的 section header/footer 会悬浮粘住，
+        // 上下滑动时说明文字压在行上跟着动（2026-12-11 用户视频实测）。
+        super.init(style: .grouped)
         self.title = title
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
