@@ -1587,7 +1587,40 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 不走 stop()（那会把本机 CarPlay 也停掉）。重连失败时留在空闲监听，探针继续等仪表 SET。
         if exitedIdle { _ = startReceiver(automatic: false); return }
         if running || waitingForNetwork { stop(); return }
-        startReceiver(automatic: false)
+        // 手机还连着别的 Wi-Fi（家里/店里）时不要直接启动：日志 30c1b358 实测，
+        // 先在旧网络 IP 上请求 CarPlay、切网后再重启，iOS 侧会话被毒化——
+        // PXC 握手次次通过但 CarPlay 永不连 7000，仪表 10 秒掐会话无限循环。
+        // 手动启动和蓝牙唤醒一样：先切回车机 Wi-Fi 并验证，再启动投屏。
+        let boundSSID = ZeehoBindingStore.boundSSID ?? ""
+        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
+        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else {
+            startReceiver(automatic: false)
+            return
+        }
+        statusLabel.text = CWL("正在切回车机 Wi-Fi…")
+        startButton.isEnabled = false
+        Task { [weak self] in
+            guard let self else { return }
+            if await self.currentWiFiSSID() == boundSSID {
+                self.startButton.isEnabled = true
+                self.startReceiver(automatic: false)
+                return
+            }
+            self.log(CWL("[手动启动] 当前不在车机 Wi-Fi，先切回再启动投屏"))
+            let error: Error? = await withCheckedContinuation { continuation in
+                ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
+                    continuation.resume(returning: error)
+                }
+            }
+            self.startButton.isEnabled = true
+            if let error {
+                self.log(CWL("[手动启动] 切回车机 Wi-Fi 失败：{1}", [error.localizedDescription]))
+                self.statusLabel.text = CWL("切回车机 Wi-Fi 失败，请在系统设置里手动连接后重试。")
+                return
+            }
+            self.log(CWL("[手动启动] 已切回车机 Wi-Fi，启动投屏"))
+            self.startReceiver(automatic: false)
+        }
     }
 
     /// 启动本机 CarPlay：手动点启动和自动启动（蓝牙唤醒 / 快捷指令 / 仪表按 SET 重连）
