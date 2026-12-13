@@ -354,6 +354,9 @@ final class PxcConnection: @unchecked Sendable {
         case Command.dataStart:
             condition.lock()
             guard configured else { condition.unlock(); throw TailingError.protocolFailure("仪表在媒体配置前请求开流") }
+            // 上游 fda72b3 思路：重新开流时丢弃开流前积压的拉帧请求，
+            // 旧拉帧不能在新流里发出一帧（我们的拉帧是 Bool 标志，清掉即隔离）。
+            frameRequested = false
             mediaStarted = true; condition.broadcast(); condition.unlock()
             try socket.write(TailingProtocol.auxiliary(Command.dataStart + 1, token: request.token, payload: Data()))
             log("\(dashboard) 仪表要求开流，已回 113（等待仪表逐帧拉画面）")
