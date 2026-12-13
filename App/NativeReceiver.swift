@@ -6,6 +6,9 @@ import CoreGraphics
 final class NativeReceiver {
     private let queue = DispatchQueue(label: "TDSCarKit.receiver")
     private var listener: NWListener?
+    private var listenerPort: UInt16?
+    /// 自连测试进行中：下一个回环连接是自己的探针，不当 CarPlay 控制连接。
+    private var selfProbePending = false
     private var connections: [UUID: NWConnection] = [:]
     private var sessions: [UUID: SessionState] = [:]
     /// Access units handed to the main thread but not yet consumed. Over the limit, the local
@@ -176,7 +179,8 @@ final class NativeReceiver {
                 switch state {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
-                    self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
+                    self.listenerPort = actualPort
+                    self.log(CWL("原生 RTSP 监听器已在全接口端口 {1} 就绪（含 127.0.0.1 回环）", [String(describing: actualPort)]))
                     DispatchQueue.main.async { onReady?(actualPort) }
                 case .failed(let error):
                     if port != nil, case .posix(.EADDRINUSE) = error {
@@ -190,6 +194,12 @@ final class NativeReceiver {
             candidate.newConnectionHandler = { [weak self, weak candidate] connection in
                 guard let self, self.generation == generation, self.listener === candidate,
                       self.connections.count < 8 else { connection.cancel(); return }
+                if self.selfProbePending, case .hostPort(let host, _) = connection.endpoint, "\(host)" == "127.0.0.1" {
+                    self.selfProbePending = false
+                    self.log(CWL("[诊断] RTSP 监听器已 accept 自连探针，监听器正常；7000 不来是 iOS 没拨号"))
+                    connection.cancel()
+                    return
+                }
                 let id = UUID(); self.connections[id] = connection
                 let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
@@ -198,7 +208,7 @@ final class NativeReceiver {
                     guard let self, let connection else { return }
                     switch update {
                     case .ready:
-                        self.log(CWL("收到控制连接"))
+                        self.log(CWL("收到控制连接（来自 {1}）", [state.peerAddress.isEmpty ? "?" : state.peerAddress]))
                         DispatchQueue.main.async { [weak self] in self?.onControlConnected?() }
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
                     case .failed, .cancelled:
@@ -215,6 +225,38 @@ final class NativeReceiver {
                 listen(configuration: configuration, identity: identity, port: nil, onReady: onReady)
             } else { fail(CWL("无法创建监听器：{1}", [String(describing: error.localizedDescription)])) }
         } catch { fail(CWL("无法创建监听器：{1}", [String(describing: error)])) }
+    }
+    /// 监听器自连测试：自己连一次 127.0.0.1:监听端口。成功说明监听器在
+    /// accept，CarPlay 不连 7000 是 iOS 会话管理器没受理；失败先修监听器。
+    func selfProbe() {
+        queue.async { [weak self] in
+            guard let self, let port = self.listenerPort,
+                  let endpointPort = NWEndpoint.Port(rawValue: port) else {
+                self?.log(CWL("[诊断] 自连测试跳过：监听端口未知"))
+                return
+            }
+            self.selfProbePending = true
+            let probe = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
+            probe.stateUpdateHandler = { [weak self, weak probe] state in
+                switch state {
+                case .ready:
+                    self?.log(CWL("[诊断] 自连 127.0.0.1:{1} 成功", [String(describing: port)]))
+                    probe?.cancel()
+                case .failed(let error):
+                    self?.selfProbePending = false
+                    self?.log(CWL("[诊断] 自连 127.0.0.1:{1} 失败：{2}，监听器可能没在 accept", [String(describing: port), String(describing: error)]))
+                default: break
+                }
+            }
+            probe.start(queue: self.queue)
+            self.queue.asyncAfter(deadline: .now() + 2) { [weak self, weak probe] in
+                if self?.selfProbePending == true {
+                    self?.selfProbePending = false
+                    self?.log(CWL("[诊断] 自连测试 2 秒无结果"))
+                }
+                probe?.cancel()
+            }
+        }
     }
     private func fail(_ message: String) {
         log(message); stopOnQueue()

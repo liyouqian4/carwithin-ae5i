@@ -98,12 +98,12 @@ struct ReceiverConfiguration {
     /// 包括进程被杀没机会清理的情况）就先轮换，再落盘「已请求未连上」；
     /// 控制连接建立时由 markCarPlayConnected 清标记，下次复用同一标识。
     static func deviceIDForNewSession() -> String {
+        // 构建 66：每次新会话都轮换，不再依赖台账标记。构建 65 实测仍失败
+        // （日志 17e68d50）：台账在 UserDefaults，用户每版卸载重装即清，
+        // 且轮换无日志、无法确认是否触发。智行冷启动也是身份轮换打法。
         let defaults = UserDefaults.standard
-        if defaults.bool(forKey: "carPlaySessionUnresolved") {
-            _ = rotateDeviceID()
-        }
         defaults.set(true, forKey: "carPlaySessionUnresolved")
-        return persistentDeviceID()
+        return rotateDeviceID()
     }
 
     static func markCarPlayConnected() {

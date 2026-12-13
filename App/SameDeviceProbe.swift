@@ -22,6 +22,9 @@ final class SameDeviceProbe {
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
+    /// 0x4301 发出 5 秒仍无控制连接时回调：上层自连一次 127.0.0.1:7000，
+    /// 分清是监听器没在 accept，还是 iOS 会话管理器没受理（智行静默判定）。
+    var onSelfProbe: (() -> Void)?
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, expectsLocalControl: Bool = true) {
         stop(); active = true; self.identity = identity; self.configuration = configuration
@@ -69,9 +72,9 @@ final class SameDeviceProbe {
         ReceiverConfiguration.markCarPlayConnected()
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
-    private func requestSession(_ configuration: ReceiverConfiguration) throws {
+    private func requestSession(_ configuration: ReceiverConfiguration, address: String) throws {
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
-        try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
+        try send(AccessoryMessages.startSession(address: address, port: configuration.port,
             deviceID: configuration.deviceID, wifi: wifi))
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
@@ -144,21 +147,35 @@ final class SameDeviceProbe {
                 }
             }
             if controlConnected || (!expectsLocalControl && requested) { return }
-            try requestSession(configuration)
+            // 构建 66：首轮用回环地址 127.0.0.1（智行冷启动打法）。CarPlay RTSP
+            // 不再依赖车机 Wi-Fi 接口/路由：切网后 iOS 连 192.168.0.50 可能被
+            // 无外网 Wi-Fi 与 5G 默认路由搞迷路，回环则恒通（监听器全接口）。
+            // +3 秒仍回环补发，+6/+9 秒回退局域网地址，防回环被系统拒绝。
+            let firstAddress = expectsLocalControl ? "127.0.0.1" : configuration.address
+            try requestSession(configuration, address: firstAddress)
             if !requested && expectsLocalControl {
                 let run = generation
-                for delay in [3.0, 6.0, 9.0] {
+                for (delay, address) in [(3.0, "127.0.0.1"), (6.0, configuration.address), (9.0, configuration.address)] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self, self.active, self.generation == run, !self.controlConnected else { return }
-                        do { try self.requestSession(configuration) }
+                        do {
+                            try self.requestSession(self.configuration ?? configuration, address: address)
+                            self.onLog?(CWL("已补发 CarPlay 请求（{1}:{2}）", [address, String(describing: configuration.port)]))
+                        }
                         catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
                     }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                    self.onLog?(CWL("[诊断] 0x4301 发出 5 秒仍无控制连接，做监听器自连测试"))
+                    self.onSelfProbe?()
                 }
             }
             requested = true
             stage(expectsLocalControl
-                ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
+                ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [firstAddress, String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
+        case 0x4302: onLog?(CWL("iOS 拒绝了 CarPlay 会话请求（0x4302）"))
         case 0x4304: onLog?(CWL("iOS 已确认结束 CarPlay 会话（0x4304）"))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
         }

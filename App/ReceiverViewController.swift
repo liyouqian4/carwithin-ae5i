@@ -423,6 +423,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ])
         receiver.onLog = { [weak self] in self?.log($0) }
         receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        sameDevice.onSelfProbe = { [weak self] in self?.receiver.selfProbe() }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
             // Nothing local is visible in the background without PiP: save the decoding work.
@@ -1708,6 +1709,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         var config = ReceiverConfiguration(name: nameField.text ?? "极核 AE5i", address: address,
             ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: false,
             deviceID: ReceiverConfiguration.deviceIDForNewSession())
+        log(CWL("本轮配件端点标识尾号 {1}（每次启动轮换）", [String(config.deviceID.suffix(5))]))
         configureDisplay(&config)
         // `*` 退出后待命重连：不管待命开关，都强制待命（连上、推待命画面保活、等 SET）。
         if forceStandby { config.zeehoStandbyMode = true }
