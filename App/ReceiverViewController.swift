@@ -215,6 +215,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override var prefersStatusBarHidden: Bool { fullscreenContainer != nil }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
+    /// Wi-Fi 断开重连自愈（构建 67）：本轮启动失败后只自动做一次，防无限循环；
+    /// 手动点启动或成功出画时清零，下一轮失败可再自愈一次。
+    private var wifiResetAttempted = false
+    private var wifiResetTask: Task<Void, Never>?
     private var identity: AccessoryIdentity?
     private var running = false
     private var checkingForUpdates = false
@@ -437,6 +441,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 if !self.displayedVideo {
                     self.inlineVideoContainer.isHidden = false
                     self.displayedVideo = true; self.statusLabel.text = CWL("正在显示 CarPlay")
+                    self.wifiResetAttempted = false
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
@@ -513,6 +518,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         receiver.onZeehoOutputFailure = { [weak self] message in
             guard let self, self.running else { return }
+            // 启动阶段失败（还没出过画，典型是 PXC 握手过但 iOS 不连 7000、仪表
+            // 10 秒掐会话，日志 cb9d3802 回环+自连已定性 iOS 没拨号）：重启车机能
+            // 好，靠的是 Wi-Fi 断开重连冲掉 iOS 侧卡死状态。App 自己模拟一次：
+            // 移除车机 Wi-Fi 配置断开、等几秒、重新加入再启动。只做一次。
+            if !self.displayedVideo, !self.softParkedAfterStar, !self.wifiResetAttempted,
+               self.attemptWiFiResetRecovery() {
+                self.log(message)
+                return
+            }
             // 正常投屏中会话死了（多半是离车送外卖、Wi-Fi 掉了）：以前只记日志就收尾，
             // 界面还显示“运行中”，回来也不重连（日志 7a2db8df 19:07:28）。
             // 进空闲监听探针：仪表消失重现后自动重连，不用掏手机；
@@ -1280,6 +1294,48 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 在车机 Wi-Fi 上待一会儿再启动就秒开。IP/Bonjour/iOS 路由切网后需要几秒稳定。
     /// 等约 4 秒，且本机 IP 是 192.168.0.x 并连续稳定后才返回；超时也返回（不卡死启动，
     /// 后续 startReceiver 自有校验）。已在车机 Wi-Fi 上启动的不走这里，不加等待。
+    /// Wi-Fi 断开重连自愈（构建 67）：见 onZeehoOutputFailure 注释。
+    /// 返回 false = 没绑定/没密码，做不了，调用方走原空闲监听路径。
+    private func attemptWiFiResetRecovery() -> Bool {
+        let boundSSID = ZeehoBindingStore.boundSSID ?? ""
+        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
+        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else { return false }
+        wifiResetAttempted = true
+        log(CWL("[自愈] 启动失败且未出画，模拟重启车机：断开车机 Wi-Fi 再重连重试（只做一次）"))
+        statusLabel.text = CWL("连接卡死，正在断开车机 Wi-Fi 重连…")
+        stop()
+        wifiResetTask = Task { [weak self] in
+            guard let self else { return }
+            let disconnected: Bool = await withCheckedContinuation { continuation in
+                ZeehoWiFiJoiner.disconnect(ssid: boundSSID) { continuation.resume(returning: $0) }
+            }
+            if Task.isCancelled { return }
+            self.log(disconnected
+                ? CWL("[自愈] 已断开车机 Wi-Fi，等 6 秒让 iOS 清掉卡死状态…")
+                : CWL("[自愈] 没能断开车机 Wi-Fi（配置可能不是本 App 添加的），等 6 秒后仍尝试重连"))
+            // 车机重启 AP 消失约 7 秒；断开后至少等 6 秒再重连，别瞬间漫游回去。
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if Task.isCancelled { return }
+            self.statusLabel.text = CWL("正在重新连接车机 Wi-Fi…")
+            let error: Error? = await withCheckedContinuation { continuation in
+                ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { continuation.resume(returning: $0) }
+            }
+            if Task.isCancelled { return }
+            if let error {
+                self.log(CWL("[自愈] 重新连接车机 Wi-Fi 失败：{1}", [error.localizedDescription]))
+                self.statusLabel.text = CWL("自愈重连失败，请在系统设置里手动连接车机 Wi-Fi 后重试。")
+                self.wifiResetTask = nil
+                return
+            }
+            self.log(CWL("[自愈] 已重新连上车机 Wi-Fi，等稳定后重试投屏"))
+            await self.waitForStableBikeNetwork(source: "自愈")
+            self.wifiResetTask = nil
+            if Task.isCancelled || self.running { return }
+            self.startReceiver(automatic: true)
+        }
+        return true
+    }
+
     private func waitForStableBikeNetwork(source: String) async {
         log(CWL("[{1}] 已切回车机 Wi-Fi，等网络稳定再启动投屏", [source]))
         var candidate: String?
@@ -1615,8 +1671,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func toggleReceiver() {
         // `*` 退出后的空闲监听中：按钮是“重新进入 CarPlay”，点它就是手动重连，
         // 不走 stop()（那会把本机 CarPlay 也停掉）。重连失败时留在空闲监听，探针继续等仪表 SET。
+        if wifiResetTask != nil {
+            wifiResetTask?.cancel(); wifiResetTask = nil
+            stop(); return
+        }
         if exitedIdle { _ = startReceiver(automatic: false); return }
         if running || waitingForNetwork { stop(); return }
+        wifiResetAttempted = false
         // 手机还连着别的 Wi-Fi（家里/店里）时不要直接启动：日志 30c1b358 实测，
         // 先在旧网络 IP 上请求 CarPlay、切网后再重启，iOS 侧会话被毒化——
         // PXC 握手次次通过但 CarPlay 永不连 7000，仪表 10 秒掐会话无限循环。

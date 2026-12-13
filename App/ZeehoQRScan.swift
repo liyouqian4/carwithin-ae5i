@@ -156,6 +156,32 @@ enum ZeehoWiFiJoiner {
         }
     }
 
+    /// 断开车机 Wi-Fi（构建 67 自愈）：移除本 App apply 过的配置，手机随即掉网，
+    /// 模拟重启车机时 AP 消失、Wi-Fi 断开重连对 iOS 侧卡死状态的冲刷。
+    /// 注意 removeConfiguration 只移除本 App 添加的配置；用户在系统设置里手动
+    /// 连的网络移不掉，那种情况轮询会发现仍连着，回调 false，调用方照常等待后重连。
+    /// completion(true) = 已确认断开；false = 6 秒内没断开（配置非本 App 添加等）。
+    static func disconnect(ssid: String, completion: @escaping (Bool) -> Void) {
+        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+        verifyDisconnected(ssid: ssid, attemptsLeft: 12, completion: completion)
+    }
+
+    private static func verifyDisconnected(ssid: String, attemptsLeft: Int, completion: @escaping (Bool) -> Void) {
+        isConnected(ssid: ssid) { connected in
+            if !connected {
+                DispatchQueue.main.async { completion(true) }
+                return
+            }
+            if attemptsLeft <= 1 {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                verifyDisconnected(ssid: ssid, attemptsLeft: attemptsLeft - 1, completion: completion)
+            }
+        }
+    }
+
     /// 一次验证：当前 SSID 就是目标即算连上；SSID 读不到时
     /// （没连 Wi-Fi，或没给定位权限导致 fetchCurrent 读不到名），
     /// 退到子网判断——车机永远是 192.168.0.x。SSID 读到了但不是目标时
