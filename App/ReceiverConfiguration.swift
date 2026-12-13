@@ -77,12 +77,37 @@ struct ReceiverConfiguration {
 
     static func persistentDeviceID() -> String {
         if let existing = UserDefaults.standard.string(forKey: "receiverDeviceID") { return existing }
+        return rotateDeviceID()
+    }
+
+    /// 换一个新的配件端点标识并落盘。iOS 按端点标识缓存 CarPlay 会话：
+    /// 上次会话没连上（请求了 0x4301 但控制连接没来）时，复用同一标识
+    /// iOS 会认为旧会话还在、不再连 7000，杀后台重开也一样（日志 11107c52）。
+    /// 换标识等于换一个新配件，iOS 必须建新会话。
+    @discardableResult
+    static func rotateDeviceID() -> String {
         var random = [UInt8](repeating: 0, count: 6)
         _ = SecRandomCopyBytes(kSecRandomDefault, random.count, &random)
         random[0] = (random[0] | 2) & 0xfe
         let value = random.map { String(format: "%02X", $0) }.joined(separator: ":")
         UserDefaults.standard.set(value, forKey: "receiverDeviceID")
         return value
+    }
+
+    /// 新会话用的端点标识：上次请求过 CarPlay 却没连上（台账标记未清，
+    /// 包括进程被杀没机会清理的情况）就先轮换，再落盘「已请求未连上」；
+    /// 控制连接建立时由 markCarPlayConnected 清标记，下次复用同一标识。
+    static func deviceIDForNewSession() -> String {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "carPlaySessionUnresolved") {
+            _ = rotateDeviceID()
+        }
+        defaults.set(true, forKey: "carPlaySessionUnresolved")
+        return persistentDeviceID()
+    }
+
+    static func markCarPlayConnected() {
+        UserDefaults.standard.set(false, forKey: "carPlaySessionUnresolved")
     }
 
     func validate(requiresLocalAddress: Bool = true, requiresWiFiCredentials: Bool = true) throws {

@@ -52,6 +52,13 @@ final class SameDeviceProbe {
         } catch { finish(CWL("本机传输失败：{1}", [String(describing: error.localizedDescription)])) }
     }
     func stop() {
+        // 先发 0x4303 请求 iOS 结束 CarPlay 会话再拆端点。不发的话 iOS 按
+        // 端点标识缓存着旧会话，下次 0x4301 它不再连 7000（日志 11107c52：
+        // 握手全过、7000 永不连、杀后台重开也不行，只能重启车机断 Wi-Fi）。
+        if active, requested {
+            try? send(IAP2Message(id: 0x4303, parameters: []))
+            onLog?(CWL("已发送 0x4303 请求结束 CarPlay 会话"))
+        }
         active = false; generation = UUID(); transport.stop(); transport.onData = nil; parser = IAP2Parser()
         identity = nil; configuration = nil; messageBytes = Data(); sequence = 0x10; acknowledgement = 0
         session = 1; lastPayloadSequence = nil; linked = false; authenticated = false; identified = false; requested = false; controlConnected = false
@@ -59,6 +66,7 @@ final class SameDeviceProbe {
     func didConnectControl() {
         guard active else { return }
         controlConnected = true
+        ReceiverConfiguration.markCarPlayConnected()
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
@@ -151,6 +159,7 @@ final class SameDeviceProbe {
             stage(expectsLocalControl
                 ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
+        case 0x4304: onLog?(CWL("iOS 已确认结束 CarPlay 会话（0x4304）"))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
         }
     }

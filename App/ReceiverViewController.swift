@@ -1707,7 +1707,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         var config = ReceiverConfiguration(name: nameField.text ?? "极核 AE5i", address: address,
             ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: false,
-            deviceID: ReceiverConfiguration.persistentDeviceID())
+            deviceID: ReceiverConfiguration.deviceIDForNewSession())
         configureDisplay(&config)
         // `*` 退出后待命重连：不管待命开关，都强制待命（连上、推待命画面保活、等 SET）。
         if forceStandby { config.zeehoStandbyMode = true }
