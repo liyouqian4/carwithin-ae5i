@@ -1163,6 +1163,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
             if joinAttempted, joinError == nil {
+                // 刚切完网立刻启动必挂（日志 d35b7a40）：等约 4 秒网络稳定再启动。
+                // 蓝牙唤醒在后台，等待不长，后台保活/蓝牙事件窗口够用。
+                await self.waitForStableBikeNetwork(source: "蓝牙唤醒")
+                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 self.startReceiver(automatic: true)
                 return
             }
@@ -1173,7 +1177,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 if !boundSSID.isEmpty {
                     if await self.currentWiFiSSID() == boundSSID {
-                        self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
+                        // iOS 自己刚切回来同样是新切网，等稳定再启动（日志 d35b7a40）。
+                        await self.waitForStableBikeNetwork(source: "蓝牙唤醒")
+                        guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                         self.startReceiver(automatic: true)
                         return
                     }
@@ -1266,6 +1272,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 continuation.resume(returning: network?.ssid)
             }
         }
+    }
+
+    /// 切回车机 Wi-Fi 后等网络稳定再启动投屏（日志 d35b7a40，构建 63 实测）：
+    /// 刚切完网立刻启动必挂——PXC 握手通过但 iOS CarPlay 不连 7000，仪表 10 秒掐会话；
+    /// 在车机 Wi-Fi 上待一会儿再启动就秒开。IP/Bonjour/iOS 路由切网后需要几秒稳定。
+    /// 等约 4 秒，且本机 IP 是 192.168.0.x 并连续稳定后才返回；超时也返回（不卡死启动，
+    /// 后续 startReceiver 自有校验）。已在车机 Wi-Fi 上启动的不走这里，不加等待。
+    private func waitForStableBikeNetwork(source: String) async {
+        log(CWL("[{1}] 已切回车机 Wi-Fi，等网络稳定再启动投屏", [source]))
+        var candidate: String?
+        var stableSamples = 0
+        for tick in 0..<20 { // 每 0.5 秒查一次，最多等 10 秒
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return }
+            let address = localCarPlayAddress
+            if address == candidate { stableSamples += 1 } else { candidate = address; stableSamples = 1 }
+            // 至少等满约 4 秒（8 个采样），且 IP 在车机子网并连续 3 次不变
+            if tick >= 7, let address, address.hasPrefix("192.168.0."), stableSamples >= 3 {
+                log(CWL("[{1}] 车机 Wi-Fi 已稳定（{2}），启动投屏", [source, address]))
+                return
+            }
+        }
+        log(CWL("[{1}] 等车机 Wi-Fi 稳定超时，仍尝试启动投屏", [source]))
     }
 
     /// 快捷指令入口：zeeho-carplay://start（URL Scheme）或 App Intent。
@@ -1612,13 +1641,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     continuation.resume(returning: error)
                 }
             }
-            self.startButton.isEnabled = true
             if let error {
+                self.startButton.isEnabled = true
                 self.log(CWL("[手动启动] 切回车机 Wi-Fi 失败：{1}", [error.localizedDescription]))
                 self.statusLabel.text = CWL("切回车机 Wi-Fi 失败，请在系统设置里手动连接后重试。")
                 return
             }
-            self.log(CWL("[手动启动] 已切回车机 Wi-Fi，启动投屏"))
+            // 刚切完网立刻启动必挂（日志 d35b7a40）：等约 4 秒、IP 稳定在 192.168.0.x
+            // 再启动；等待期间按钮保持禁用防连点，状态栏说明在等什么。
+            self.statusLabel.text = CWL("已切回车机 Wi-Fi，正在准备投屏…")
+            await self.waitForStableBikeNetwork(source: "手动启动")
+            self.startButton.isEnabled = true
+            guard !self.running else { return }
             self.startReceiver(automatic: false)
         }
     }
