@@ -11,8 +11,8 @@ struct ReceiverConfiguration {
     var password: String
     var port: UInt16 = 7000
     var width = 1024
-    var height = 488
-    var maxFPS = 30
+    var height = 600
+    var maxFPS = 60
     var videoCodec: VideoCodec = .h264
     var wifiChannel: UInt8 = 36
     var audioEnabled = true
@@ -26,7 +26,7 @@ struct ReceiverConfiguration {
     /// 只由“待命画面下按 BACK 回家”触发（ReceiverViewController forceHomeWait），不进设置开关。
     var zeehoHomeWaitMode = false
     var zeehoProfile: TailingDisplayProfile = .zeehoAE5i
-    var zeehoFrameRate: ZeehoFrameRate = .fps25
+    var zeehoFrameRate: ZeehoFrameRate = .fps60
     var zeehoVideoMode: ZeehoVideoMode = .transcode
     /// AE5i 可单独调的码率与 H.264 档位。
     var zeehoBitrate: ZeehoBitrate = .auto
@@ -118,7 +118,7 @@ struct ReceiverConfiguration {
         if requiresLocalAddress && !Self.localIPv4Addresses().contains(address) {
             throw ConfigurationError(CWL("请选择属于本机当前网络连接的 IP 地址。"))
         }
-        // AE5i 固定 1024×488；帧率 25–60，步进 5。
+        // AE5i 1024×488/600；帧率 25–60，步进 5。默认 600 全屏 60 帧（构建 68）。
         guard (320...3840).contains(width), (320...3840).contains(height), width % 2 == 0, height % 2 == 0,
               width * height <= 3840 * 2160,
               (25...60).contains(maxFPS), maxFPS % 5 == 0, (100...400).contains(widthPhysicalMM) else {

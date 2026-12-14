@@ -111,14 +111,15 @@ enum TailingDisplayProfile: Equatable, Sendable {
 
     /// 上次会话仪表上报的画面尺寸（UserDefaults 持久化）。
     /// CarPlay 源画面必须在会话开始前定好，而仪表尺寸要到媒体协商才知道，
-    /// 所以用上次记住的尺寸做计划；没记过时默认原厂 1024×488。
+    /// 所以用上次记住的尺寸做计划；没记过时默认改版全屏 1024×600（构建 68，用户固件 1.0.1 固定上报 600，
+    /// 重装后第一次就全屏，不再先 488 第二次才 600）。
     /// 仪表换固件改尺寸后，第一次仍按旧尺寸出（上下或左右留黑边），
     /// 本次协商会更新记录，下次会话即满屏。
     static var rememberedSize: InstrumentFrameSize {
         let defaults = UserDefaults.standard
         let size = InstrumentFrameSize(width: defaults.integer(forKey: "zeehoLastDisplayWidth"),
                                        height: defaults.integer(forKey: "zeehoLastDisplayHeight"))
-        return Self.zeehoAE5i.outputSize(for: size) ?? InstrumentFrameSize(width: 1024, height: 488)
+        return Self.zeehoAE5i.outputSize(for: size) ?? InstrumentFrameSize(width: 1024, height: 600)
     }
 
     /// 媒体协商拿到仪表上报尺寸后记下来，供下次会话做画面计划。
@@ -130,7 +131,7 @@ enum TailingDisplayProfile: Equatable, Sendable {
     }
 
     /// CarPlay starts producing frames before the instrument reports its media dimensions,
-    /// so plan from the last reported size; without a record, default to stock 1024×488.
+    /// so plan from the last reported size; without a record, default to the modified full-screen 1024×600.
     var preferredSize: InstrumentFrameSize {
         Self.rememberedSize
     }

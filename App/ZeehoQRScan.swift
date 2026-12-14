@@ -124,12 +124,38 @@ enum ZeehoWiFiJoiner {
     /// 手机实际还连着 5G。所以 apply 之后必须轮询验证，15 秒内没连上就报失败，
     /// 绝不存绑定、绝不弹“绑定成功”。之前 23:08 那次“成功”不能证明密码对，
     /// 因为当时手机里本来就存着这个 Wi-Fi。
+    /// 认领配置所有权（构建 68）：每次启动投屏前用保存密码重新 apply 一次。
+    /// 构建 67 实测（日志 29fc8743）：扫码由 App 加入后，连过其他 Wi-Fi 再回来
+    /// 自愈 removeConfiguration 仍断不掉。旧 join() 已在网时走快路直接成功、
+    /// 从不 apply，配置所有权从未认领；系统里若还留着手动加入的同名网络，
+    /// 移除本 App 配置也不会掉线。apply 结果与 getConfiguredSSIDs 全记日志，
+    /// 下次实测能分清是没认领上还是系统合并了用户配置。
+    static func claimOwnership(ssid: String, passphrase: String, completion: @escaping () -> Void) {
+        let configuration = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
+        configuration.joinOnce = false
+        NEHotspotConfigurationManager.shared.apply(configuration) { error in
+            if let error {
+                let ns = error as NSError
+                // alreadyAssociated = 已连在这个网络上，apply 被拒但配置在册，算认领到。
+                LocalDiagnosticLog.append("[Wi-Fi认领] apply 结果：\(ns.domain) \(ns.code) \(ns.localizedDescription)")
+            } else {
+                LocalDiagnosticLog.append("[Wi-Fi认领] apply 成功")
+            }
+            NEHotspotConfigurationManager.shared.getConfiguredSSIDs { ssids in
+                LocalDiagnosticLog.append("[Wi-Fi认领] 本 App 已配置 SSID：\(ssids.isEmpty ? "（空）" : ssids.joined(separator: "、"))；含车机：\(ssids.contains(ssid) ? "是" : "否")")
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
     static func join(ssid: String, passphrase: String, completion: @escaping (Error?) -> Void) {
-        // 已在目标网络上时直接成功，避免重复申请报错；这里也走一次验证，
-        // 只认 SSID（读不到时认 192.168.0.x 子网），不只凭 fetchCurrent 的旧状态。
+        // 构建 68：已在目标网络上也不走快路，先 apply 认领所有权再验证，
+        // 否则自愈时 removeConfiguration 断不掉（日志 29fc8743）。
         verifyConnected(ssid: ssid, attemptsLeft: 1) { already in
             if already {
-                DispatchQueue.main.async { completion(nil) }
+                claimOwnership(ssid: ssid, passphrase: passphrase) {
+                    DispatchQueue.main.async { completion(nil) }
+                }
                 return
             }
             let configuration = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
@@ -138,9 +164,12 @@ enum ZeehoWiFiJoiner {
             configuration.joinOnce = false
             NEHotspotConfigurationManager.shared.apply(configuration) { error in
                 if let error {
+                    let ns = error as NSError
+                    LocalDiagnosticLog.append("[Wi-Fi加入] apply 失败：\(ns.domain) \(ns.code) \(ns.localizedDescription)")
                     DispatchQueue.main.async { completion(error) }
                     return
                 }
+                LocalDiagnosticLog.append("[Wi-Fi加入] apply 成功，等验证连上")
                 // apply 没报错 ≠ 已连上：轮询验证，最多 15 秒（30 次 × 0.5 秒）。
                 verifyConnected(ssid: ssid, attemptsLeft: 30) { connected in
                     DispatchQueue.main.async {
@@ -160,24 +189,43 @@ enum ZeehoWiFiJoiner {
     /// 模拟重启车机时 AP 消失、Wi-Fi 断开重连对 iOS 侧卡死状态的冲刷。
     /// 注意 removeConfiguration 只移除本 App 添加的配置；用户在系统设置里手动
     /// 连的网络移不掉，那种情况轮询会发现仍连着，回调 false，调用方照常等待后重连。
-    /// completion(true) = 已确认断开；false = 6 秒内没断开（配置非本 App 添加等）。
+    /// completion(true) = 已确认真断（SSID 离开且 IP 不再是 192.168.0.x）；
+    /// false = 10 秒内没真断。构建 68：remove 前后记 getConfiguredSSIDs，
+    /// 轮询每 2 秒记一次当前 SSID/IP，断没断有实证，不假装。
     static func disconnect(ssid: String, completion: @escaping (Bool) -> Void) {
-        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-        verifyDisconnected(ssid: ssid, attemptsLeft: 12, completion: completion)
+        NEHotspotConfigurationManager.shared.getConfiguredSSIDs { before in
+            LocalDiagnosticLog.append("[自愈断开] remove 前本 App 已配置 SSID：\(before.isEmpty ? "（空）" : before.joined(separator: "、"))；含车机：\(before.contains(ssid) ? "是" : "否")")
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            LocalDiagnosticLog.append("[自愈断开] 已 removeConfiguration，轮询确认真断（最长 10 秒）")
+            verifyDisconnected(ssid: ssid, attemptsLeft: 20, elapsed: 0, completion: completion)
+        }
     }
 
-    private static func verifyDisconnected(ssid: String, attemptsLeft: Int, completion: @escaping (Bool) -> Void) {
-        isConnected(ssid: ssid) { connected in
-            if !connected {
-                DispatchQueue.main.async { completion(true) }
+    private static func verifyDisconnected(ssid: String, attemptsLeft: Int, elapsed: Double, completion: @escaping (Bool) -> Void) {
+        NEHotspotNetwork.fetchCurrent { network in
+            let currentSSID = network?.ssid
+            let address = ReceiverConfiguration.wifiIPv4Address()
+            let onBikeSubnet = address?.hasPrefix("192.168.0.") ?? false
+            // 真断 = SSID 不是车机（或读不到）且 IP 已离开车机子网，两条都满足才算。
+            let trulyDisconnected = currentSSID != ssid && !onBikeSubnet
+            if trulyDisconnected {
+                LocalDiagnosticLog.append("[自愈断开] 已真断（\(String(format: "%.1f", elapsed)) 秒）：当前 SSID \(currentSSID ?? "无")，IP \(address ?? "无")")
+                NEHotspotConfigurationManager.shared.getConfiguredSSIDs { after in
+                    LocalDiagnosticLog.append("[自愈断开] remove 后本 App 已配置 SSID：\(after.isEmpty ? "（空）" : after.joined(separator: "、"))")
+                    DispatchQueue.main.async { completion(true) }
+                }
                 return
             }
+            if Int(elapsed * 2) % 4 == 0 {
+                LocalDiagnosticLog.append("[自愈断开] \(String(format: "%.1f", elapsed)) 秒仍连着：SSID \(currentSSID ?? "无")，IP \(address ?? "无")")
+            }
             if attemptsLeft <= 1 {
+                LocalDiagnosticLog.append("[自愈断开] 10 秒没真断：SSID \(currentSSID ?? "无")，IP \(address ?? "无")")
                 DispatchQueue.main.async { completion(false) }
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                verifyDisconnected(ssid: ssid, attemptsLeft: attemptsLeft - 1, completion: completion)
+                verifyDisconnected(ssid: ssid, attemptsLeft: attemptsLeft - 1, elapsed: elapsed + 0.5, completion: completion)
             }
         }
     }

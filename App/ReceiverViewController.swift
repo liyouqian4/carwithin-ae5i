@@ -1125,7 +1125,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let boundSSID = ZeehoBindingStore.boundSSID ?? ""
             // 已在车机 Wi-Fi 上：直接启动。
             if !boundSSID.isEmpty, await self.currentWiFiSSID() == boundSSID {
-                self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
+                self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，认领配置后启动投屏"))
+                await self.claimBikeWiFiOwnership()
+                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 self.startReceiver(automatic: true)
                 return
             }
@@ -1294,6 +1296,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 在车机 Wi-Fi 上待一会儿再启动就秒开。IP/Bonjour/iOS 路由切网后需要几秒稳定。
     /// 等约 4 秒，且本机 IP 是 192.168.0.x 并连续稳定后才返回；超时也返回（不卡死启动，
     /// 后续 startReceiver 自有校验）。已在车机 Wi-Fi 上启动的不走这里，不加等待。
+    /// 启动前认领车机 Wi-Fi 配置所有权（构建 68）：已在车机 Wi-Fi 上直接启动的
+    /// 路径以前从不 apply，自愈 removeConfiguration 断不掉（日志 29fc8743）。
+    /// 没密码就跳过，不挡启动。
+    private func claimBikeWiFiOwnership() async {
+        let boundSSID = ZeehoBindingStore.boundSSID ?? ""
+        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
+        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else {
+            log(CWL("[Wi-Fi认领] 没绑定或没保存密码，跳过认领"))
+            return
+        }
+        await withCheckedContinuation { continuation in
+            ZeehoWiFiJoiner.claimOwnership(ssid: boundSSID, passphrase: passphrase) { continuation.resume() }
+        }
+    }
+
     /// Wi-Fi 断开重连自愈（构建 67）：见 onZeehoOutputFailure 注释。
     /// 返回 false = 没绑定/没密码，做不了，调用方走原空闲监听路径。
     private func attemptWiFiResetRecovery() -> Bool {
@@ -1310,11 +1327,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 ZeehoWiFiJoiner.disconnect(ssid: boundSSID) { continuation.resume(returning: $0) }
             }
             if Task.isCancelled { return }
-            self.log(disconnected
-                ? CWL("[自愈] 已断开车机 Wi-Fi，等 6 秒让 iOS 清掉卡死状态…")
-                : CWL("[自愈] 没能断开车机 Wi-Fi（配置可能不是本 App 添加的），等 6 秒后仍尝试重连"))
-            // 车机重启 AP 消失约 7 秒；断开后至少等 6 秒再重连，别瞬间漫游回去。
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if !disconnected {
+                // 没真断就别假装重连（构建 67 教训）：停下明说，让用户手动开关
+                // Wi-Fi 冲掉 iOS 卡死状态，再点启动。清掉已尝试标记，下次还能自愈。
+                self.log(CWL("[自愈] 断开失败：10 秒内 Wi-Fi 没真断开，停止自动重试"))
+                self.statusLabel.text = CWL("自动断开车机 Wi-Fi 失败。请手动关闭再打开 Wi-Fi，等连回车机后点启动投屏。")
+                self.wifiResetAttempted = false
+                self.wifiResetTask = nil
+                return
+            }
+            self.log(CWL("[自愈] 已真断开车机 Wi-Fi，等 10 秒让 iOS 清掉卡死状态…"))
+            // 模拟重启车机 AP 消失时长：断开保持 10 秒再重连，别瞬间漫游回去。
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
             if Task.isCancelled { return }
             self.statusLabel.text = CWL("正在重新连接车机 Wi-Fi…")
             let error: Error? = await withCheckedContinuation { continuation in
@@ -1693,7 +1717,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         Task { [weak self] in
             guard let self else { return }
             if await self.currentWiFiSSID() == boundSSID {
+                self.log(CWL("[手动启动] 已在车机 Wi-Fi，认领配置后启动投屏"))
+                await self.claimBikeWiFiOwnership()
                 self.startButton.isEnabled = true
+                guard !self.running else { return }
                 self.startReceiver(automatic: false)
                 return
             }
@@ -2115,7 +2142,7 @@ extension ReceiverViewController {
         zeehoStandbySwitch.addTarget(self, action: #selector(zeehoStandbyChanged), for: .valueChanged)
         bleWakeSwitch.isOn = ZeehoBLEWake.isEnabled
         bleWakeSwitch.addTarget(self, action: #selector(bleWakeChanged), for: .valueChanged)
-        let savedAE5iFrameRate = ZeehoFrameRate(rawValue: defaults.integer(forKey: "zeehoAE4iFrameRate")) ?? .fps25
+        let savedAE5iFrameRate = ZeehoFrameRate(rawValue: defaults.integer(forKey: "zeehoAE4iFrameRate")) ?? .fps60
         zeehoAE5iFrameRateControl.selectedSegmentIndex = ZeehoFrameRate.allCases.firstIndex(of: savedAE5iFrameRate) ?? 0
         zeehoAE5iFrameRateControl.addTarget(self, action: #selector(zeehoAE5iSettingsChanged), for: .valueChanged)
         let savedAE5iBitrate = ZeehoBitrate(rawValue: defaults.integer(forKey: "zeehoAE4iBitrate")) ?? .auto
