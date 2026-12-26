@@ -146,9 +146,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 蓝牙唤醒等 Wi-Fi 的等待任务（主动切回车机 Wi-Fi，失败再等自动加入）。
     private var bleWakeWaitTask: Task<Void, Never>?
     /// 蓝牙唤醒正在进行的切 Wi-Fi 任务（防抖：BLE 抖动时多个唤醒共用一次切网）。
-    private var bleWakeJoinTask: Task<Error?, Never>?
     /// 上次切 Wi-Fi 失败的时间（防抖冷却起点）。
-    private var bleWakeJoinLastFailedAt: Date?
     /// 扫码连接入口与绑定状态（极核仪表连接卡片上）。
     private let qrScanButton = UIButton(type: .system)
     private let qrBindingLabel = UILabel()
@@ -1125,71 +1123,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let boundSSID = ZeehoBindingStore.boundSSID ?? ""
             // 已在车机 Wi-Fi 上：直接启动。
             if !boundSSID.isEmpty, await self.currentWiFiSSID() == boundSSID {
-                self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，认领配置后启动投屏"))
-                await self.claimBikeWiFiOwnership()
+                self.log(CWL("[蓝牙唤醒] 已连上车机 Wi-Fi，启动投屏"))
                 guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 self.startReceiver(automatic: true)
                 return
             }
-            // 送外卖回来时手机常还连着店里的 Wi-Fi（KFC/奶茶店）：iOS 不会主动从一个
-            // 能上网的网络切到没网的车机 AP，等自动加入永远等不到（构建 51 之前就是这么等的）。
-            // 所以蓝牙一连上就主动切：用扫码绑定时存好的密码调 NEHotspotConfiguration
-            // 强制加入车机 Wi-Fi（和扫码入网同一条路，带 15 秒验证）。
-            // 密码存在本机钥匙串（AfterFirstUnlock，锁屏也能读），只用来入网，不上传。
-            // 防抖（日志 c5ed4be3）：BLE 一抖会连着来好几个唤醒，扎堆调 apply() 会被 iOS
-            // 同秒拒掉（21:32–21:34 四连败）；已有在飞的就等它出结果，30 秒内刚失败过就跳过。
-            // 失败原因必须记下来：构建 52 把 apply() 的错误吞了，7 次失败都不知道为什么。
-            let savedPassphrase: String? = !boundSSID.isEmpty ? try? WiFiCredentials.password(for: boundSSID) : nil
-            var joinAttempted = false
-            var joinError: Error?
-            if !boundSSID.isEmpty, let passphrase = savedPassphrase {
-                if let inFlight = self.bleWakeJoinTask {
-                    self.log(CWL("[蓝牙唤醒] 已有切 Wi-Fi 在进行，等它出结果"))
-                    _ = await inFlight.value
-                    // 不在这里启动：创建方成功会直接启动；这里等下面的 15 秒轮询看到车机 Wi-Fi 再启动。
-                } else if let lastFailed = self.bleWakeJoinLastFailedAt, Date().timeIntervalSince(lastFailed) < 30 {
-                    self.log(CWL("[蓝牙唤醒] 30 秒内刚切失败过，这次跳过主动切，等自动加入"))
-                } else {
-                    self.log(CWL("[蓝牙唤醒] 正在切回车机 Wi-Fi…"))
-                    let task = Task<Error?, Never> {
-                        await withCheckedContinuation { continuation in
-                            ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
-                                continuation.resume(returning: error)
-                            }
-                        }
-                    }
-                    self.bleWakeJoinTask = task
-                    joinError = await task.value
-                    self.bleWakeJoinTask = nil
-                    joinAttempted = true
-                }
-            } else if !boundSSID.isEmpty {
-                // 绑了 SSID 但没存下密码（重装后没重扫，或钥匙串读不到）：只能等自动加入。
-                self.log(CWL("[蓝牙唤醒] 没有保存的车机 Wi-Fi 密码，等自动加入（重装后需重扫二维码绑定）"))
-            }
-            // 切网结果先记下来，再查取消——新唤醒取消旧任务时不能把旧结果吞掉
-            //（日志 c5ed4be3 里 3 次切网没下文，就是取消后直接 return 了）。
-            if joinAttempted {
-                if let joinError {
-                    self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败：{1}", [joinError.localizedDescription]))
-                    self.log(CWL("[蓝牙唤醒] 切回车机 Wi-Fi 失败，再等 15 秒看 iOS 会不会自己切回来"))
-                    self.bleWakeJoinLastFailedAt = Date()
-                } else {
-                    self.log(CWL("[蓝牙唤醒] 已切回车机 Wi-Fi，启动投屏"))
-                }
-            }
-            guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
-            if joinAttempted, joinError == nil {
-                // 刚切完网立刻启动必挂（日志 d35b7a40）：等约 4 秒网络稳定再启动。
-                // 蓝牙唤醒在后台，等待不长，后台保活/蓝牙事件窗口够用。
-                await self.waitForStableBikeNetwork(source: "蓝牙唤醒")
-                guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
-                self.startReceiver(automatic: true)
-                return
+            // 构建 69 起不再主动拉起车机 Wi-Fi：NEHotspotConfiguration apply() 会弹
+            // 「是否加入极核 Wi-Fi」系统框，人不在手机边就一直卡在断联。改为等用户
+            // 手动连上车机 Wi-Fi（下面轮询最多等 60 秒），连上自动启动。
+            if !boundSSID.isEmpty {
+                self.log(CWL("[蓝牙唤醒] 还没连上车机 Wi-Fi，等手动连接（App 不再主动拉起）"))
             }
             // 没绑过 SSID：只要有了 Wi-Fi 地址就启动（走设置里的 SSID）。
             // 有绑定但主动切失败：再等 15 秒看 iOS 会不会自己切回来。
-            for _ in 0..<30 { // 每 0.5 秒查一次，最多 15 秒
+            for _ in 0..<120 { // 每 0.5 秒查一次，最多等手动连接 60 秒
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
                 if !boundSSID.isEmpty {
@@ -1207,9 +1154,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 }
             }
             guard !Task.isCancelled, !self.running || self.exitedIdle else { return }
-            self.log(CWL("[蓝牙唤醒] 15 秒内没等到车机 Wi-Fi，请手动打开 App 点「启动本机 CarPlay」"))
+            self.log(CWL("[蓝牙唤醒] 60 秒内没等到手动连接车机 Wi-Fi"))
             ZeehoBLEWake.postNotification(title: CWL("极核 CarPlay 等待 Wi-Fi"),
-                body: CWL("已连上车机蓝牙，但还没连上车机 Wi-Fi。请打开 App 点「启动本机 CarPlay」。"))
+                body: CWL("已连上车机蓝牙。请在系统设置里手动连接车机 Wi-Fi，再打开 App 点「启动本机 CarPlay」。"))
         }
     }
 
@@ -1296,68 +1243,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 在车机 Wi-Fi 上待一会儿再启动就秒开。IP/Bonjour/iOS 路由切网后需要几秒稳定。
     /// 等约 4 秒，且本机 IP 是 192.168.0.x 并连续稳定后才返回；超时也返回（不卡死启动，
     /// 后续 startReceiver 自有校验）。已在车机 Wi-Fi 上启动的不走这里，不加等待。
-    /// 启动前认领车机 Wi-Fi 配置所有权（构建 68）：已在车机 Wi-Fi 上直接启动的
-    /// 路径以前从不 apply，自愈 removeConfiguration 断不掉（日志 29fc8743）。
-    /// 没密码就跳过，不挡启动。
-    private func claimBikeWiFiOwnership() async {
-        let boundSSID = ZeehoBindingStore.boundSSID ?? ""
-        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
-        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else {
-            log(CWL("[Wi-Fi认领] 没绑定或没保存密码，跳过认领"))
-            return
-        }
-        await withCheckedContinuation { continuation in
-            ZeehoWiFiJoiner.claimOwnership(ssid: boundSSID, passphrase: passphrase) { continuation.resume() }
-        }
-    }
-
-    /// Wi-Fi 断开重连自愈（构建 67）：见 onZeehoOutputFailure 注释。
-    /// 返回 false = 没绑定/没密码，做不了，调用方走原空闲监听路径。
+    /// Wi-Fi 断开重连自愈（构建 67）已在构建 69 停用：它靠 removeConfiguration
+    /// 断开再 apply() 重连拉起 Wi-Fi，正是用户要取消的动作。启动失败走原空闲
+    /// 监听，用户手动开关 Wi-Fi 后再点启动。
     private func attemptWiFiResetRecovery() -> Bool {
-        let boundSSID = ZeehoBindingStore.boundSSID ?? ""
-        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
-        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else { return false }
-        wifiResetAttempted = true
-        log(CWL("[自愈] 启动失败且未出画，模拟重启车机：断开车机 Wi-Fi 再重连重试（只做一次）"))
-        statusLabel.text = CWL("连接卡死，正在断开车机 Wi-Fi 重连…")
-        stop()
-        wifiResetTask = Task { [weak self] in
-            guard let self else { return }
-            let disconnected: Bool = await withCheckedContinuation { continuation in
-                ZeehoWiFiJoiner.disconnect(ssid: boundSSID) { continuation.resume(returning: $0) }
-            }
-            if Task.isCancelled { return }
-            if !disconnected {
-                // 没真断就别假装重连（构建 67 教训）：停下明说，让用户手动开关
-                // Wi-Fi 冲掉 iOS 卡死状态，再点启动。清掉已尝试标记，下次还能自愈。
-                self.log(CWL("[自愈] 断开失败：10 秒内 Wi-Fi 没真断开，停止自动重试"))
-                self.statusLabel.text = CWL("自动断开车机 Wi-Fi 失败。请手动关闭再打开 Wi-Fi，等连回车机后点启动投屏。")
-                self.wifiResetAttempted = false
-                self.wifiResetTask = nil
-                return
-            }
-            self.log(CWL("[自愈] 已真断开车机 Wi-Fi，等 10 秒让 iOS 清掉卡死状态…"))
-            // 模拟重启车机 AP 消失时长：断开保持 10 秒再重连，别瞬间漫游回去。
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            if Task.isCancelled { return }
-            self.statusLabel.text = CWL("正在重新连接车机 Wi-Fi…")
-            let error: Error? = await withCheckedContinuation { continuation in
-                ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { continuation.resume(returning: $0) }
-            }
-            if Task.isCancelled { return }
-            if let error {
-                self.log(CWL("[自愈] 重新连接车机 Wi-Fi 失败：{1}", [error.localizedDescription]))
-                self.statusLabel.text = CWL("自愈重连失败，请在系统设置里手动连接车机 Wi-Fi 后重试。")
-                self.wifiResetTask = nil
-                return
-            }
-            self.log(CWL("[自愈] 已重新连上车机 Wi-Fi，等稳定后重试投屏"))
-            await self.waitForStableBikeNetwork(source: "自愈")
-            self.wifiResetTask = nil
-            if Task.isCancelled || self.running { return }
-            self.startReceiver(automatic: true)
-        }
-        return true
+        return false
     }
 
     private func waitForStableBikeNetwork(source: String) async {
@@ -1702,47 +1592,27 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if exitedIdle { _ = startReceiver(automatic: false); return }
         if running || waitingForNetwork { stop(); return }
         wifiResetAttempted = false
-        // 手机还连着别的 Wi-Fi（家里/店里）时不要直接启动：日志 30c1b358 实测，
-        // 先在旧网络 IP 上请求 CarPlay、切网后再重启，iOS 侧会话被毒化——
-        // PXC 握手次次通过但 CarPlay 永不连 7000，仪表 10 秒掐会话无限循环。
-        // 手动启动和蓝牙唤醒一样：先切回车机 Wi-Fi 并验证，再启动投屏。
+        // 构建 69 起 App 不再主动拉起车机 Wi-Fi（apply() 弹系统加入框、人不在
+        // 手机边就卡断联）。已在车机 Wi-Fi 上直接启动；不在就提示手动连接，
+        // 不在旧网络上抢跑启动（日志 30c1b358 的会话毒化问题靠这一步挡住）。
         let boundSSID = ZeehoBindingStore.boundSSID ?? ""
-        let passphrase: String? = !boundSSID.isEmpty ? (try? WiFiCredentials.password(for: boundSSID)) ?? nil : nil
-        guard !boundSSID.isEmpty, let passphrase, !passphrase.isEmpty else {
+        guard !boundSSID.isEmpty else {
             startReceiver(automatic: false)
             return
         }
-        statusLabel.text = CWL("正在切回车机 Wi-Fi…")
+        statusLabel.text = CWL("正在检查车机 Wi-Fi…")
         startButton.isEnabled = false
         Task { [weak self] in
             guard let self else { return }
-            if await self.currentWiFiSSID() == boundSSID {
-                self.log(CWL("[手动启动] 已在车机 Wi-Fi，认领配置后启动投屏"))
-                await self.claimBikeWiFiOwnership()
-                self.startButton.isEnabled = true
+            self.startButton.isEnabled = true
+            if await self.isOnBikeWiFi() {
+                self.log(CWL("[手动启动] 已在车机 Wi-Fi，启动投屏"))
                 guard !self.running else { return }
                 self.startReceiver(automatic: false)
-                return
+            } else {
+                self.log(CWL("[手动启动] 当前不在车机 Wi-Fi，App 不再主动拉起，请手动连接"))
+                self.statusLabel.text = CWL("还没连上车机 Wi-Fi。请在系统设置里手动连接车机 Wi-Fi 后，再点启动投屏。")
             }
-            self.log(CWL("[手动启动] 当前不在车机 Wi-Fi，先切回再启动投屏"))
-            let error: Error? = await withCheckedContinuation { continuation in
-                ZeehoWiFiJoiner.join(ssid: boundSSID, passphrase: passphrase) { error in
-                    continuation.resume(returning: error)
-                }
-            }
-            if let error {
-                self.startButton.isEnabled = true
-                self.log(CWL("[手动启动] 切回车机 Wi-Fi 失败：{1}", [error.localizedDescription]))
-                self.statusLabel.text = CWL("切回车机 Wi-Fi 失败，请在系统设置里手动连接后重试。")
-                return
-            }
-            // 刚切完网立刻启动必挂（日志 d35b7a40）：等约 4 秒、IP 稳定在 192.168.0.x
-            // 再启动；等待期间按钮保持禁用防连点，状态栏说明在等什么。
-            self.statusLabel.text = CWL("已切回车机 Wi-Fi，正在准备投屏…")
-            await self.waitForStableBikeNetwork(source: "手动启动")
-            self.startButton.isEnabled = true
-            guard !self.running else { return }
-            self.startReceiver(automatic: false)
         }
     }
 
@@ -2642,7 +2512,7 @@ extension ReceiverViewController {
                 })
             }
             rows.append(.guide(CWL("怎么用"), icon: ("info.circle.fill", Native.Color.ink2),
-                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 或 ZEEHO- 开头），再扫码绑定车机 Wi-Fi（存下密码）。绑定后，上车通电、蓝牙一连，后台 App 自动切回车机 Wi-Fi 并启动投屏，不用掏手机。")))
+                CWL("先点「扫描车机 BLE 蓝牙设备」绑定车机蓝牙（CFMOTO- 或 ZEEHO- 开头），再扫码绑定车机 Wi-Fi（存下密码）。绑定后，上车通电、蓝牙一连，手动连上车机 Wi-Fi 后 App 自动启动投屏（App 不再主动拉起 Wi-Fi）。")))
             rows.append(.guide(CWL("搜不到设备？"), icon: ("questionmark.circle.fill", Native.Color.ink2),
                 CWL("先退出极核 App 再扫：ZEEHO App 连着车机蓝牙时，车机可能不广播，扫不到。已绑过的设备不用扫，打开总开关后直接用系统记录重连。")))
             rows.append(.guide(CWL("强杀后台后"), icon: ("exclamationmark.triangle.fill", Native.Color.ink2),
@@ -2651,7 +2521,7 @@ extension ReceiverViewController {
                 CWL("去 iPhone「快捷指令」→「自动化」→ 新建：触发条件选「蓝牙」连接车机蓝牙（CFMOTO- 或 ZEEHO- 开头）时，动作为「运行『启动极核 CarPlay』」（App 动作）或「打开 URL：zeeho-carplay://start」。配好后即使 App 被清理，上车连蓝牙也能前台拉起。")))
             rows.append(.guide(CWL("经典蓝牙触发"), icon: ("info.circle.fill", Native.Color.ink2),
                 CWL("没做：iOS 没有干净的系统 API 告诉 App“某台经典蓝牙设备连上了”，只有音频路由变化——那是任何音频设备切换都会触发的信号，分辨不出是不是车机，也唤不醒被结束的 App。")))
-            return [SettingsSection(CWL("车机蓝牙自动唤醒"), footer: CWL("蓝牙一连上就主动切回车机 Wi-Fi：用扫码绑定时保存在本机钥匙串里的密码强制加入，密码不出本机。店里 Wi-Fi 还连着时 iOS 不会自动切回来。15 秒切不过去就发通知提醒手动点启动；重装后需重扫二维码重新保存密码。"), rows)]
+            return [SettingsSection(CWL("车机蓝牙自动唤醒"), footer: CWL("蓝牙一连上就等车机 Wi-Fi：App 不再主动拉起 Wi-Fi（避免弹「是否加入」系统框卡住）。手动在系统设置里连上车机 Wi-Fi 后自动启动投屏；60 秒没等到就发通知提醒。"), rows)]
         }
     }
 
