@@ -544,7 +544,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                 lines.append(CWL("机型：{1}", [model]))
             }
         } else {
-            lines.append(CWL("还没绑定仪表：先回首页扫码绑定，检查连接时才能自动连车机 Wi-Fi。"))
+            lines.append(CWL("还没绑定仪表：先回首页扫码绑定。推送前请手动在系统设置里连上车机 Wi-Fi。"))
         }
         if let ssid = currentSSID {
             lines.append(CWL("当前 Wi-Fi：{1}", [ssid]))
@@ -690,13 +690,21 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
 
     @objc private func checkDashboard() {
         guard !pushing else { return }
+        // 构建71：OTA 也不自动加入车机 Wi-Fi（不弹系统加入框），用户手动连。
+        // 不在车机子网直接提示，不探 10086、不抢跑推送。
+        guard ReceiverConfiguration.wifiIPv4Address()?.hasPrefix("192.168.0.") == true else {
+            reachable = false
+            let bound = ZeehoBindingStore.boundSSID ?? ""
+            reachDetail = bound.isEmpty
+                ? CWL("还没连车机 Wi-Fi。请先在系统设置里手动连上车机 Wi-Fi，再回来点“检查连接”。")
+                : CWL("还没连车机 Wi-Fi。请先在系统设置里手动连上 {1}，再回来点“检查连接”。", [bound])
+            LocalDiagnosticLog.append("[固件推送] 未在车机子网，提示手动连接，未自动加入")
+            updateUI()
+            return
+        }
         reachable = nil
-        reachDetail = CWL("正在连接车机 Wi-Fi 并检查 10086…")
+        reachDetail = CWL("正在检查 10086…")
         updateUI()
-        // 不用用户手动连车机 Wi-Fi：有扫码绑定就用存好的密码自动加入，再测 10086。
-        // 没绑定/没存密码时直接测（用户可能已手动连上），连不上再提示。
-        let bound = ZeehoBindingStore.boundSSID ?? ""
-        let passphrase = bound.isEmpty ? nil : (try? WiFiCredentials.password(for: bound)) ?? nil
         let probe: () -> Void = { [weak self] in
             guard let self else { return }
             NEHotspotNetwork.fetchCurrent { [weak self] network in
@@ -724,17 +732,7 @@ final class FirmwarePushViewController: UIViewController, UIDocumentPickerDelega
                 }
             }
         }
-        if !bound.isEmpty, let passphrase, !passphrase.isEmpty {
-            ZeehoWiFiJoiner.join(ssid: bound, passphrase: passphrase) { [weak self] error in
-                if let error {
-                    LocalDiagnosticLog.append("[固件推送] 自动加入车机 Wi-Fi 失败：\(error.localizedDescription)，仍直接测 10086")
-                }
-                DispatchQueue.main.async { probe() }
-                _ = self
-            }
-        } else {
-            probe()
-        }
+        probe()
     }
 
     @objc private func pushOnlyChanged() {
