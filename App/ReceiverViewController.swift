@@ -143,6 +143,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 上一次完整握手的时刻：监听一直通时每 10 秒才握手一次，
     /// 避免每 2 秒发一次投屏请求打扰仪表。
     private var probeLastHandshakeAt = Date.distantPast
+    /// 上一次探针时本机是否在车机子网（192.168.0.x）：由不在变在 = 手机连回车机
+    /// Wi-Fi（系统自动连已知网络或手动连），本身就是“回来”的证据，不依赖探针
+    /// 消失计数（后台探针被系统挂起时计数可能没攒够）。
+    private var probeWasOnBikeNetwork = false
+    /// 空闲监听自动重连已尝试次数：出画清零；上限 5 次，防仪表拒绝时反复猛冲。
+    /// 跨 enterExitedIdleListening 保留——自动重连的会话又死了会重新进监听，
+    /// 那时仪表一直在线、消失计数是 0，不保留就永远不再重试（构建 69 日志）。
+    private var probeReconnectAttempts = 0
     /// 蓝牙唤醒等 Wi-Fi 的等待任务（主动切回车机 Wi-Fi，失败再等自动加入）。
     private var bleWakeWaitTask: Task<Void, Never>?
     /// 蓝牙唤醒正在进行的切 Wi-Fi 任务（防抖：BLE 抖动时多个唤醒共用一次切网）。
@@ -440,6 +448,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.inlineVideoContainer.isHidden = false
                     self.displayedVideo = true; self.statusLabel.text = CWL("正在显示 CarPlay")
                     self.wifiResetAttempted = false
+                    self.probeReconnectAttempts = 0
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
@@ -1401,7 +1410,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 探测目标在主线程解析好存起来（字段在运行中不可编辑，不会变），
         // 探针任务在后台线程跑，不直接读 UITextField。
         probeTargetIP = zeehoTargetAddressForProbe()
-        probeUnavailableStreak = 0
+        probeWasOnBikeNetwork = localCarPlayAddress?.hasPrefix("192.168.0.") ?? false
+        // 自动重连失败后重新进监听：仪表一直在线、消失计数攒不起来，
+        // 预置计数让探针在静默期后继续重试（次数上限在 check 里把关）。
+        probeUnavailableStreak = probeReconnectAttempts > 0 ? 2 : 0
         probeLastUp = true
         probeLastHandshakeAt = .distantPast
         exitedIdleTask = Task { [weak self] in
@@ -1431,9 +1443,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 靠手动点「重新进入 CarPlay」。
     private func checkExitedIdleProbe() -> Bool {
         guard let exitedAt, let targetIP = probeTargetIP else { return false }
-        guard let localIP = localCarPlayAddress else {
-            // 手机不在任何 Wi-Fi 上（离车走远了，只剩 5G）：仪表肯定探不到，算一次“消失”。
-            // 不这样计，回来时 streak 是 0，“消失重现”永远不成立，探针永远不重连。
+        let localIP = localCarPlayAddress
+        let onBikeNetwork = localIP?.hasPrefix("192.168.0.") ?? false
+        if onBikeNetwork && !probeWasOnBikeNetwork {
+            // 手机刚连回车机 Wi-Fi（系统自动连已知网络或手动连）：这就是回来，
+            // 不等消失计数攒够（后台探针可能被挂起、没攒到）。
+            probeUnavailableStreak = max(probeUnavailableStreak, 2)
+            log(CWL("[重连] 本机已回到车机 Wi-Fi（{1}），探仪表是否就绪…", [localIP ?? ""]))
+        }
+        probeWasOnBikeNetwork = onBikeNetwork
+        guard let localIP, onBikeNetwork else {
+            // 不在车机 Wi-Fi 上（离车走远、或连着别的 Wi-Fi）：算一次“消失”。
             probeLastUp = false
             probeUnavailableStreak += 1
             return false
@@ -1446,28 +1466,38 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             probeUnavailableStreak += 1
             return false
         }
-        // 第二层：完整握手。只在“刚由断变通”或每 10 秒做一次，
-        // 避免每 2 秒发一次投屏请求打扰仪表。
+        // 节奏把关：只在“刚由断变通”或每 10 秒评估一次重连，
+        // 避免每 2 秒发一次投屏请求打扰仪表、失败时猛冲。
         let now = Date()
         guard transitionedUp || now.timeIntervalSince(probeLastHandshakeAt) >= 10 else { return false }
         probeLastHandshakeAt = now
-        guard TailingConnection.probeAnnouncement(localIP: localIP, targetIP: targetIP) else {
-            probeUnavailableStreak += 1
-            return false
-        }
-        // 仪表接受投屏请求。静默期内不重连，计数留着（SET 可能就按在静默期内）。
+        // 静默期内不重连，计数留着（SET 可能就按在静默期内）。
         guard now.timeIntervalSince(exitedAt) >= 5 else { return false }
         guard probeUnavailableStreak >= 2 else {
-            // 一直接收得到、从没消失过：仪表没走，SET 没带来新状态，不自动重连。
+            // 一直接收得到、从没消失过：仪表没走（`*` 退出场景），不自动重连，
+            // 靠手动点「重新进入 CarPlay」或仪表按 SET。
             // 把计数清零，避免一次瞬断攒下的计数以后误触发。
             probeUnavailableStreak = 0
             return false
         }
-        log(CWL("[* 退出] 仪表重新就绪（按 SET 后），正在重新进入 CarPlay…"))
-        // 重连失败时留在空闲监听：计数清零，等下一次“消失重现”再试，
-        // 避免每 2 秒重试一次、反复发失败通知。
-        guard startReceiver(automatic: true) else {
+        guard probeReconnectAttempts < 5 else {
+            log(CWL("[重连] 自动重连已试 5 次仍未成功，等仪表按 SET 或手动启动"))
             probeUnavailableStreak = 0
+            return false
+        }
+        // 构建 70：不再用完整握手 status=true 当重连门槛。仪表在原生界面时
+        // 10930 大概率不接受投屏请求（status 非 true），要按 SET 才接受——
+        // 构建 69 日志里探针就卡死在这道门槛上，离车回来永远不重连，
+        // 直到手动按 SET。61 能重连靠的是蓝牙唤醒 apply() 拉起 Wi-Fi 后
+        // 直接启动、根本不走探针。69 取消 apply() 后探针成了唯一自动路径，
+        // 必须以“回到车机子网 + 10930 端口通 + 消失重现”为据直接重建会话；
+        // 握手结果只记日志供诊断。重建失败由次数上限+10 秒节奏兜底重试。
+        let accepted = TailingConnection.probeAnnouncement(localIP: localIP, targetIP: targetIP)
+        probeReconnectAttempts += 1
+        log(CWL("[重连] 仪表已回来（握手接受={1}），第 {2} 次自动重连…",
+                [accepted ? "是" : "否", String(probeReconnectAttempts)]))
+        guard startReceiver(automatic: true) else {
+            // 启动没起来：计数保留，10 秒节奏后重试（次数上限把关）。
             return false
         }
         return true
