@@ -94,6 +94,18 @@ final class NativeReceiver {
     var onControlConnected: (() -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onFailure: (() -> Void)?
+    /// 停帧恢复：源画面无新帧且关键帧请求无效时，主线程回调请求重启会话（模拟回前台源重启）。
+    var onStallRestartRequested: (() -> Void)?
+    // 停帧检测（构建72，上游1.3.0停帧恢复适配）：转码输出会重复编码旧帧，
+    // 输出FPS正常不代表源画面在更新，必须看源访问单元到达与内容变化。
+    private var stallTimer: DispatchSourceTimer?
+    private var lastSourceUnitAt: TimeInterval?
+    private var lastContentChangeAt: TimeInterval?
+    private var lastContentHash: UInt64 = 0
+    private var stallStage = 0
+    private var stallSince: TimeInterval = 0
+    private var staticKeyframeRequests = 0
+    private var lastStaticRequestAt: TimeInterval = 0
 
     /// BMS updates are serialized with output startup; CoreGraphics images are
     /// immutable and reused by the instrument encoder until the next update.
@@ -109,6 +121,7 @@ final class NativeReceiver {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
+            self.startStallMonitor()
             self.displaySize = (configuration.width, configuration.height)
             if let target = configuration.zeehoAddress {
                 let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
@@ -427,7 +440,69 @@ final class NativeReceiver {
     private static func containsRandomAccess(_ accessUnit: Data, codec: VideoCodec) -> Bool {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
+    func discardZeehoRenderCaches() {
+        queue.async { [weak self] in self?.zeeho.discardRenderCaches() }
+    }
+    private static func contentHash(_ data: Data) -> UInt64 {
+        var hash: UInt64 = 1469598103934665603
+        func mix(_ byte: UInt8) { hash ^= UInt64(byte); hash &*= 1099511628211 }
+        mix(UInt8(truncatingIfNeeded: data.count)); mix(UInt8(truncatingIfNeeded: data.count >> 8))
+        let n = data.count
+        for range in [0..<min(n,256), max(0,n/2-128)..<min(n,n/2+128), max(0,n-256)..<n] {
+            for i in range { mix(data[data.startIndex + i]) }
+        }
+        return hash
+    }
+    private func recordSourceUnit(_ data: Data) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lastSourceUnitAt = now
+        let hash = Self.contentHash(data)
+        if hash != lastContentHash {
+            lastContentHash = hash
+            lastContentChangeAt = now
+            staticKeyframeRequests = 0
+        }
+        if stallStage > 0 {
+            log(CWL("[停帧] 源画面已恢复更新"))
+            stallStage = 0
+        }
+    }
+    private func startStallMonitor() {
+        stallTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.checkSourceStall() }
+        stallTimer = timer
+        timer.resume()
+    }
+    private func checkSourceStall() {
+        guard zeeho.isCasting, let lastUnit = lastSourceUnitAt else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastUnit >= 5 {
+            // 后台/锁屏时iOS停更CarPlay源：无访问单元到达是确定停帧（静态画面也会持续来帧）。
+            if stallStage == 0 {
+                stallStage = 1; stallSince = now
+                log(CWL("[停帧] 源画面已 {1} 秒无新帧，请求关键帧恢复", [String(Int(now - lastUnit))]))
+                requestKeyFrameOnQueue(reason: CWL("停帧恢复"))
+            } else if stallStage == 1, now - stallSince >= 3 {
+                stallStage = 2
+                log(CWL("[停帧] 关键帧请求后仍无新帧，重启会话模拟回前台恢复"))
+                DispatchQueue.main.async { [weak self] in self?.onStallRestartRequested?() }
+            }
+            return
+        }
+        // 帧在来但内容不变：可能是静态地图，只限次要关键帧，绝不重启（防误触发）。
+        if let changed = lastContentChangeAt, now - changed >= 30,
+           staticKeyframeRequests < 3, now - lastStaticRequestAt >= 30 {
+            staticKeyframeRequests += 1; lastStaticRequestAt = now
+            log(CWL("[停帧] 源画面内容 {1} 秒未变（静态画面不重启），请求关键帧确认 {2}/3",
+                    [String(Int(now - changed)), String(staticKeyframeRequests)]))
+            requestKeyFrameOnQueue(reason: CWL("停帧确认"))
+        }
+    }
     private func stopOnQueue() {
+        stallTimer?.cancel(); stallTimer = nil
+        lastSourceUnitAt = nil; lastContentChangeAt = nil; stallStage = 0; staticKeyframeRequests = 0
         generation = UUID(); listener?.cancel(); listener = nil
         zeeho.stop()
         #if DEBUG
@@ -514,6 +589,7 @@ final class NativeReceiver {
                     defer { self.recordPerformance(arrival: diagnosticArrival, bytes: data.count,
                         work: ProcessInfo.processInfo.systemUptime - diagnosticArrival) }
                     #endif
+                    self.recordSourceUnit(data)
                     let keyframe = Self.containsRandomAccess(data, codec: codec)
                     if keyframe { self.keyframeArrived() }
                     if configuration.zeehoAddress != nil {

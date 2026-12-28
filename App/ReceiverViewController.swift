@@ -572,6 +572,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.hideFullscreen()
         }
         receiver.onFailure = { [weak self] in self?.stop() }
+        receiver.onStallRestartRequested = { [weak self] in self?.restartForSourceStall() }
         sameDevice.onStage = { [weak self] message in
             guard let self, self.running, !self.displayedVideo else { return }
             self.statusLabel.text = CWL("正在连接 CarPlay…")
@@ -1900,6 +1901,30 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         zeehoAE5iFrameRateControl.isEnabled = value
         zeehoAE5iBitrateControl.isEnabled = value
         zeehoAE5iEncodeProfileControl.isEnabled = value
+    }
+    private var stallRestartCount = 0
+    private var stallRestartLastAt: TimeInterval = 0
+    /// 停帧恢复最后手段：重启接收会话，模拟用户打开App回前台时iOS恢复源画面的效果。
+    /// 限3次、间隔至少60秒；静态画面不会走到这里（检测层只对无帧到达触发）。
+    private func restartForSourceStall() {
+        guard running, displayedVideo, !softParkedAfterStar, !homeWaitActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard stallRestartCount < 3, now - stallRestartLastAt >= 60 else {
+            log(CWL("[停帧] 会话重启已达上限或冷却中，不再自动重启"))
+            return
+        }
+        stallRestartCount += 1; stallRestartLastAt = now
+        log(CWL("[停帧] 重启CarPlay会话恢复源画面（第 {1}/3 次）", [String(stallRestartCount)]))
+        stop(keepVehicleNavigation: true)
+        restartingAutomatically = true
+        _ = startReceiver(automatic: true)
+        restartingAutomatically = false
+    }
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        guard running else { return }
+        receiver.discardZeehoRenderCaches()
+        log(CWL("iOS 内存警告，已释放可重建的画布缓存"))
     }
     @objc private func willResignActive() {
         guard running else { return }

@@ -21,6 +21,11 @@ final class InstrumentVideoCanvas {
         cachedJPEG = nil
     }
 
+    /// 内存警告时释放可重建缓存（上游3227db4适配）：保留BMS叠加与布局，下帧自动重合成。
+    func discardRenderCaches() {
+        cachedJPEG = nil; cachedBounds = nil
+        scaledPool = nil; scaledPoolSize = nil
+    }
     func jpeg(_ image: CVPixelBuffer, in bounds: CGRect, refresh: Bool) -> Data? {
         // 上游 36fa7ee：每帧 autoreleasepool，避免 CIImage 滞留。
         autoreleasepool {

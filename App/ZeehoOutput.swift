@@ -16,6 +16,10 @@ final class ZeehoOutput {
         queue.async { current?.setBMSOverlay(image, configuration: configuration) }
     }
 
+    func discardRenderCaches() {
+        let current = session
+        queue.async { current?.discardRenderCaches() }
+    }
     deinit { stop() }
 
     func start(localAddress: String, targetAddress: String, profile: TailingDisplayProfile,
@@ -275,6 +279,7 @@ final class ZeehoOutput {
             onLog(String(format: "[回家访问] 媒体启动 0x70 到达（进入 home-wait 后 %.1f 秒，第 %d 次）", logged.elapsed, logged.count))
         }
 
+        func discardRenderCaches() { canvas.discardRenderCaches() }
         // Output-queue only. Once compositing is needed, remain in transcode
         // until the next session to avoid switching codecs on a dependent P-frame.
         func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
