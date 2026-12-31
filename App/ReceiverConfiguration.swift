@@ -11,8 +11,8 @@ struct ReceiverConfiguration {
     var password: String
     var port: UInt16 = 7000
     var width = 1024
-    var height = 600
-    var maxFPS = 60
+    var height = 488
+    var maxFPS = 30
     var videoCodec: VideoCodec = .h264
     var wifiChannel: UInt8 = 36
     var audioEnabled = true
@@ -26,7 +26,7 @@ struct ReceiverConfiguration {
     /// 只由“待命画面下按 BACK 回家”触发（ReceiverViewController forceHomeWait），不进设置开关。
     var zeehoHomeWaitMode = false
     var zeehoProfile: TailingDisplayProfile = .zeehoAE5i
-    var zeehoFrameRate: ZeehoFrameRate = .fps60
+    var zeehoFrameRate: ZeehoFrameRate = .fps25
     var zeehoVideoMode: ZeehoVideoMode = .transcode
     /// AE5i 可单独调的码率与 H.264 档位。
     var zeehoBitrate: ZeehoBitrate = .auto
@@ -77,37 +77,12 @@ struct ReceiverConfiguration {
 
     static func persistentDeviceID() -> String {
         if let existing = UserDefaults.standard.string(forKey: "receiverDeviceID") { return existing }
-        return rotateDeviceID()
-    }
-
-    /// 换一个新的配件端点标识并落盘。iOS 按端点标识缓存 CarPlay 会话：
-    /// 上次会话没连上（请求了 0x4301 但控制连接没来）时，复用同一标识
-    /// iOS 会认为旧会话还在、不再连 7000，杀后台重开也一样（日志 11107c52）。
-    /// 换标识等于换一个新配件，iOS 必须建新会话。
-    @discardableResult
-    static func rotateDeviceID() -> String {
         var random = [UInt8](repeating: 0, count: 6)
         _ = SecRandomCopyBytes(kSecRandomDefault, random.count, &random)
         random[0] = (random[0] | 2) & 0xfe
         let value = random.map { String(format: "%02X", $0) }.joined(separator: ":")
         UserDefaults.standard.set(value, forKey: "receiverDeviceID")
         return value
-    }
-
-    /// 新会话用的端点标识：上次请求过 CarPlay 却没连上（台账标记未清，
-    /// 包括进程被杀没机会清理的情况）就先轮换，再落盘「已请求未连上」；
-    /// 控制连接建立时由 markCarPlayConnected 清标记，下次复用同一标识。
-    static func deviceIDForNewSession() -> String {
-        // 构建 66：每次新会话都轮换，不再依赖台账标记。构建 65 实测仍失败
-        // （日志 17e68d50）：台账在 UserDefaults，用户每版卸载重装即清，
-        // 且轮换无日志、无法确认是否触发。智行冷启动也是身份轮换打法。
-        let defaults = UserDefaults.standard
-        defaults.set(true, forKey: "carPlaySessionUnresolved")
-        return rotateDeviceID()
-    }
-
-    static func markCarPlayConnected() {
-        UserDefaults.standard.set(false, forKey: "carPlaySessionUnresolved")
     }
 
     func validate(requiresLocalAddress: Bool = true, requiresWiFiCredentials: Bool = true) throws {
@@ -118,7 +93,7 @@ struct ReceiverConfiguration {
         if requiresLocalAddress && !Self.localIPv4Addresses().contains(address) {
             throw ConfigurationError(CWL("请选择属于本机当前网络连接的 IP 地址。"))
         }
-        // AE5i 1024×488/600；帧率 25–60，步进 5。默认 600 全屏 60 帧（构建 68）。
+        // AE5i 固定 1024×488；帧率 25–60，步进 5。
         guard (320...3840).contains(width), (320...3840).contains(height), width % 2 == 0, height % 2 == 0,
               width * height <= 3840 * 2160,
               (25...60).contains(maxFPS), maxFPS % 5 == 0, (100...400).contains(widthPhysicalMM) else {

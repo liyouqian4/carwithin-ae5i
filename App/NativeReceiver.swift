@@ -6,9 +6,6 @@ import CoreGraphics
 final class NativeReceiver {
     private let queue = DispatchQueue(label: "TDSCarKit.receiver")
     private var listener: NWListener?
-    private var listenerPort: UInt16?
-    /// 自连测试进行中：下一个回环连接是自己的探针，不当 CarPlay 控制连接。
-    private var selfProbePending = false
     private var connections: [UUID: NWConnection] = [:]
     private var sessions: [UUID: SessionState] = [:]
     /// Access units handed to the main thread but not yet consumed. Over the limit, the local
@@ -94,18 +91,6 @@ final class NativeReceiver {
     var onControlConnected: (() -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
     var onFailure: (() -> Void)?
-    /// 停帧恢复：源画面无新帧且关键帧请求无效时，主线程回调请求重启会话（模拟回前台源重启）。
-    var onStallRestartRequested: (() -> Void)?
-    // 停帧检测（构建72，上游1.3.0停帧恢复适配）：转码输出会重复编码旧帧，
-    // 输出FPS正常不代表源画面在更新，必须看源访问单元到达与内容变化。
-    private var stallTimer: DispatchSourceTimer?
-    private var lastSourceUnitAt: TimeInterval?
-    private var lastContentChangeAt: TimeInterval?
-    private var lastContentHash: UInt64 = 0
-    private var stallStage = 0
-    private var stallSince: TimeInterval = 0
-    private var staticKeyframeRequests = 0
-    private var lastStaticRequestAt: TimeInterval = 0
 
     /// BMS updates are serialized with output startup; CoreGraphics images are
     /// immutable and reused by the instrument encoder until the next update.
@@ -121,7 +106,6 @@ final class NativeReceiver {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
-            self.startStallMonitor()
             self.displaySize = (configuration.width, configuration.height)
             if let target = configuration.zeehoAddress {
                 let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
@@ -192,8 +176,7 @@ final class NativeReceiver {
                 switch state {
                 case .ready:
                     guard let actualPort = candidate.port?.rawValue else { self.fail(CWL("监听器未获得端口")); return }
-                    self.listenerPort = actualPort
-                    self.log(CWL("原生 RTSP 监听器已在全接口端口 {1} 就绪（含 127.0.0.1 回环）", [String(describing: actualPort)]))
+                    self.log(CWL("原生 RTSP 监听器已在端口 {1} 就绪", [String(describing: actualPort)]))
                     DispatchQueue.main.async { onReady?(actualPort) }
                 case .failed(let error):
                     if port != nil, case .posix(.EADDRINUSE) = error {
@@ -207,12 +190,6 @@ final class NativeReceiver {
             candidate.newConnectionHandler = { [weak self, weak candidate] connection in
                 guard let self, self.generation == generation, self.listener === candidate,
                       self.connections.count < 8 else { connection.cancel(); return }
-                if self.selfProbePending, case .hostPort(let host, _) = connection.endpoint, "\(host)" == "127.0.0.1" {
-                    self.selfProbePending = false
-                    self.log(CWL("[诊断] RTSP 监听器已 accept 自连探针，监听器正常；7000 不来是 iOS 没拨号"))
-                    connection.cancel()
-                    return
-                }
                 let id = UUID(); self.connections[id] = connection
                 let state = SessionState(credentials: self.airPlayIdentity)
                 self.sessions[id] = state
@@ -221,7 +198,7 @@ final class NativeReceiver {
                     guard let self, let connection else { return }
                     switch update {
                     case .ready:
-                        self.log(CWL("收到控制连接（来自 {1}）", [state.peerAddress.isEmpty ? "?" : state.peerAddress]))
+                        self.log(CWL("收到控制连接"))
                         DispatchQueue.main.async { [weak self] in self?.onControlConnected?() }
                         self.receive(connection, id: id, state: state, configuration: configuration, identity: identity)
                     case .failed, .cancelled:
@@ -238,38 +215,6 @@ final class NativeReceiver {
                 listen(configuration: configuration, identity: identity, port: nil, onReady: onReady)
             } else { fail(CWL("无法创建监听器：{1}", [String(describing: error.localizedDescription)])) }
         } catch { fail(CWL("无法创建监听器：{1}", [String(describing: error)])) }
-    }
-    /// 监听器自连测试：自己连一次 127.0.0.1:监听端口。成功说明监听器在
-    /// accept，CarPlay 不连 7000 是 iOS 会话管理器没受理；失败先修监听器。
-    func selfProbe() {
-        queue.async { [weak self] in
-            guard let self, let port = self.listenerPort,
-                  let endpointPort = NWEndpoint.Port(rawValue: port) else {
-                self?.log(CWL("[诊断] 自连测试跳过：监听端口未知"))
-                return
-            }
-            self.selfProbePending = true
-            let probe = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
-            probe.stateUpdateHandler = { [weak self, weak probe] state in
-                switch state {
-                case .ready:
-                    self?.log(CWL("[诊断] 自连 127.0.0.1:{1} 成功", [String(describing: port)]))
-                    probe?.cancel()
-                case .failed(let error):
-                    self?.selfProbePending = false
-                    self?.log(CWL("[诊断] 自连 127.0.0.1:{1} 失败：{2}，监听器可能没在 accept", [String(describing: port), String(describing: error)]))
-                default: break
-                }
-            }
-            probe.start(queue: self.queue)
-            self.queue.asyncAfter(deadline: .now() + 2) { [weak self, weak probe] in
-                if self?.selfProbePending == true {
-                    self?.selfProbePending = false
-                    self?.log(CWL("[诊断] 自连测试 2 秒无结果"))
-                }
-                probe?.cancel()
-            }
-        }
     }
     private func fail(_ message: String) {
         log(message); stopOnQueue()
@@ -440,69 +385,7 @@ final class NativeReceiver {
     private static func containsRandomAccess(_ accessUnit: Data, codec: VideoCodec) -> Bool {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
-    func discardZeehoRenderCaches() {
-        queue.async { [weak self] in self?.zeeho.discardRenderCaches() }
-    }
-    private static func contentHash(_ data: Data) -> UInt64 {
-        var hash: UInt64 = 1469598103934665603
-        func mix(_ byte: UInt8) { hash ^= UInt64(byte); hash &*= 1099511628211 }
-        mix(UInt8(truncatingIfNeeded: data.count)); mix(UInt8(truncatingIfNeeded: data.count >> 8))
-        let n = data.count
-        for range in [0..<min(n,256), max(0,n/2-128)..<min(n,n/2+128), max(0,n-256)..<n] {
-            for i in range { mix(data[data.startIndex + i]) }
-        }
-        return hash
-    }
-    private func recordSourceUnit(_ data: Data) {
-        let now = ProcessInfo.processInfo.systemUptime
-        lastSourceUnitAt = now
-        let hash = Self.contentHash(data)
-        if hash != lastContentHash {
-            lastContentHash = hash
-            lastContentChangeAt = now
-            staticKeyframeRequests = 0
-        }
-        if stallStage > 0 {
-            log(CWL("[停帧] 源画面已恢复更新"))
-            stallStage = 0
-        }
-    }
-    private func startStallMonitor() {
-        stallTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
-        timer.setEventHandler { [weak self] in self?.checkSourceStall() }
-        stallTimer = timer
-        timer.resume()
-    }
-    private func checkSourceStall() {
-        guard zeeho.isCasting, let lastUnit = lastSourceUnitAt else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastUnit >= 5 {
-            // 后台/锁屏时iOS停更CarPlay源：无访问单元到达是确定停帧（静态画面也会持续来帧）。
-            if stallStage == 0 {
-                stallStage = 1; stallSince = now
-                log(CWL("[停帧] 源画面已 {1} 秒无新帧，请求关键帧恢复", [String(Int(now - lastUnit))]))
-                requestKeyFrameOnQueue(reason: CWL("停帧恢复"))
-            } else if stallStage == 1, now - stallSince >= 3 {
-                stallStage = 2
-                log(CWL("[停帧] 关键帧请求后仍无新帧，重启会话模拟回前台恢复"))
-                DispatchQueue.main.async { [weak self] in self?.onStallRestartRequested?() }
-            }
-            return
-        }
-        // 帧在来但内容不变：可能是静态地图，只限次要关键帧，绝不重启（防误触发）。
-        if let changed = lastContentChangeAt, now - changed >= 30,
-           staticKeyframeRequests < 3, now - lastStaticRequestAt >= 30 {
-            staticKeyframeRequests += 1; lastStaticRequestAt = now
-            log(CWL("[停帧] 源画面内容 {1} 秒未变（静态画面不重启），请求关键帧确认 {2}/3",
-                    [String(Int(now - changed)), String(staticKeyframeRequests)]))
-            requestKeyFrameOnQueue(reason: CWL("停帧确认"))
-        }
-    }
     private func stopOnQueue() {
-        stallTimer?.cancel(); stallTimer = nil
-        lastSourceUnitAt = nil; lastContentChangeAt = nil; stallStage = 0; staticKeyframeRequests = 0
         generation = UUID(); listener?.cancel(); listener = nil
         zeeho.stop()
         #if DEBUG
@@ -589,7 +472,6 @@ final class NativeReceiver {
                     defer { self.recordPerformance(arrival: diagnosticArrival, bytes: data.count,
                         work: ProcessInfo.processInfo.systemUptime - diagnosticArrival) }
                     #endif
-                    self.recordSourceUnit(data)
                     let keyframe = Self.containsRandomAccess(data, codec: codec)
                     if keyframe { self.keyframeArrived() }
                     if configuration.zeehoAddress != nil {
